@@ -46,10 +46,12 @@ type Agent struct {
 	nextPortCount uint16
 
 	currentLoad utils.Counter
+
+	heartBeatTimer uint8
 }
 
 // TODO: handle getting free port and communicating it to controller
-func NewAgent(lisPort string, nodeID string) (*Agent, error) {
+func NewAgent(lisPort string, nodeID string, heartBeat uint8) (*Agent, error) {
 	//listen, err := net.Listen("tcp", ":0")
 	listen, err := net.Listen("tcp", lisPort)
 	if err != nil {
@@ -57,11 +59,12 @@ func NewAgent(lisPort string, nodeID string) (*Agent, error) {
 	}
 
 	return &Agent{
-		nodeID:        nodeID,
-		listener:      listen,
-		msInfo:        make(map[string]*protocol.MsInfo),
-		msConn:        make(map[string]*protocol.Connection),
-		nextPortCount: BASE_PORT_MS,
+		nodeID:         nodeID,
+		listener:       listen,
+		msInfo:         make(map[string]*protocol.MsInfo),
+		msConn:         make(map[string]*protocol.Connection),
+		nextPortCount:  BASE_PORT_MS,
+		heartBeatTimer: heartBeat,
 	}, nil
 
 }
@@ -130,7 +133,7 @@ func (a *Agent) SendHeartBeat(conn *protocol.Connection) {
 	}
 
 	for {
-		time.Sleep(5 * time.Second)
+		time.Sleep(time.Duration(a.heartBeatTimer) * time.Second)
 		msg.ID = crypto.GenerateID(crypto.MESSAGE_ID)
 		if err := protocol.Send(conn.RW.Writer, msg); err != nil {
 			log["console"].Error("Error sending heartbeat: %v", err)
@@ -152,6 +155,7 @@ func (a *Agent) createMicroservice(host string, port string, ms_type string) (*p
 		platform.Executable("service"),
 		"--port", port,
 		"--type", ms_type,
+		"--heartbeat", fmt.Sprintf("%d", a.heartBeatTimer),
 	)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

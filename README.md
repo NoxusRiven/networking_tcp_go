@@ -22,7 +22,8 @@ API Gateway in first launch will generate public and private key files if they a
 After generating those files API public key should be coppied and renamed to client main file (default cmd/client) as 'api_pub.pem', this step is needed for encrypting and decrypting contentns between CLI and API, and otherwise client app wont launch
 
 # Config file
-Config file is in json format. File should have name 'system.config.json' it will contain data of each system node, following data is:
+Config file is in json format. File should have name 'system.config.json' it will contain data of each system node and configuration for whole system, following data is:
+1. Node Configuration
 - "node" - name of the node, names are predefined as follows:
     * "api"
     * "controller"
@@ -32,6 +33,8 @@ Config file is in json format. File should have name 'system.config.json' it wil
 - "port" - port of the listener on which node will listen, port specified is base port that will be incremented with each new instance
     (for now only for ms)
 - "host" - ip of the computer that executes program, only field that is optional, default value is "localhost"
+2. System Configuration
+- "heartbeat" - frequency in which nodes will send heartbeat messages to thier 'parents' in SECONDS
 
 For now host only will work for API and Controller. If config has to be present, with at least "node" (hast to be valid name) and "port"
 

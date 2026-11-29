@@ -36,19 +36,22 @@ type LoadBalancer struct {
 	RWmu sync.RWMutex
 
 	currentLoad utils.Counter
+
+	hearBeatTimer uint8
 }
 
-func NewLoadBalancer(listPort string) (*LoadBalancer, error) {
+func NewLoadBalancer(listPort string, heartbeat uint8) (*LoadBalancer, error) {
 	listen, err := net.Listen("tcp", listPort)
 	if err != nil {
 		return nil, err
 	}
 
 	return &LoadBalancer{
-		listener: listen,
-		msInfo:   make(map[protocol.ServiceType][]*protocol.MsInfo),
-		msConn:   make(map[string]*protocol.Connection),
-		apiConn:  make(map[string]*protocol.Connection),
+		listener:      listen,
+		msInfo:        make(map[protocol.ServiceType][]*protocol.MsInfo),
+		msConn:        make(map[string]*protocol.Connection),
+		apiConn:       make(map[string]*protocol.Connection),
+		hearBeatTimer: heartbeat,
 	}, nil
 }
 
@@ -309,7 +312,7 @@ func (lb *LoadBalancer) SendHeartBeat(conn *protocol.Connection) {
 	}
 
 	for {
-		time.Sleep(5 * time.Second)
+		time.Sleep(time.Duration(lb.hearBeatTimer) * time.Second)
 
 		msg.ID = crypto.GenerateID(crypto.MESSAGE_ID)
 		msg.Content = strconv.FormatUint(uint64(lb.currentLoad.GetValue()), 10)

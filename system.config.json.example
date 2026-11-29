@@ -1,25 +1,10 @@
 {
-    "config": 
-    [
-        {
-            "node" : "api",
-            "port" : "11111"
-        },
-        {
-            "node" : "controller",
-            "port" : "22222"
-        },
-        {
-            "node" : "agent",
-            "port" : "33333"
-        },
-        {
-            "node" : "loadbalancer",
-            "port" : "44444"
-        },
-        {
-            "node" : "microservice",
-            "port" : "55555"
-        }
-    ]
+    "nodes": [
+        { "node": "api", "port": 1111 },
+        { "node": "controller", "port": 2222 },
+        { "node": "agent", "port": 3333 },
+        { "node": "loadbalancer", "port": 4444 },
+        { "node": "microservice", "port": 5555 }
+    ],
+    "heartbeat": "6"
 }

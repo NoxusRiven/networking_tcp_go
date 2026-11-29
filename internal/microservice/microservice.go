@@ -32,18 +32,21 @@ type Microservice struct {
 	Service  Service
 
 	currentLoad utils.Counter
+
+	heartBeatTimer uint8
 }
 
-func NewMicroservice(listenerPort string) (*Microservice, error) {
+func NewMicroservice(listenerPort string, heartbeat uint8) (*Microservice, error) {
 	listen, err := net.Listen("tcp", listenerPort)
 	if err != nil {
 		return nil, err
 	}
 
 	return &Microservice{
-		RW:       nil,
-		listener: listen,
-		Service:  nil,
+		RW:             nil,
+		listener:       listen,
+		Service:        nil,
+		heartBeatTimer: heartbeat,
 	}, nil
 }
 
@@ -150,7 +153,7 @@ func (ms *Microservice) SendHeartBeat(conn *protocol.Connection) {
 	}
 
 	for {
-		time.Sleep(5 * time.Second)
+		time.Sleep(time.Duration(ms.heartBeatTimer) * time.Second)
 
 		msg.ID = crypto.GenerateID(crypto.MESSAGE_ID)
 		msg.Content = strconv.FormatUint(uint64(ms.currentLoad.GetValue()), 10)

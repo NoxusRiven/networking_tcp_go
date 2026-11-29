@@ -22,7 +22,9 @@ const (
 )
 
 type Config struct {
-	Nodes []ConfigNode `json:"config"`
+	Nodes []ConfigNode `json:"nodes"`
+
+	HeartBeat string `json:"heartbeat"`
 }
 
 type ConfigNode struct {
@@ -88,4 +90,13 @@ func (conf *Config) FindAddrByNodeName(nodeName CNN) (string, error) {
 	}
 
 	return "", fmt.Errorf("Node '%v' has no field 'port' defined in config file\n", nodeName)
+}
+
+func (conf *Config) FindHeartBeat() (string, error) {
+
+	if conf.HeartBeat != "" {
+		return conf.HeartBeat, nil
+	}
+
+	return "", fmt.Errorf("Config file has no member 'heartbeat' defined\n")
 }

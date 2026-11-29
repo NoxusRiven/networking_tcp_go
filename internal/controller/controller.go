@@ -44,6 +44,8 @@ type Controller struct {
 
 	PORT uint16
 
+	HEARTBEAT_TIMER string
+
 	currentNodeID string
 
 	listener net.Listener
@@ -122,6 +124,12 @@ func (c *Controller) setup() (bool, error) {
 		return false, err
 	}
 	c.PORT = controllerConf.Port
+
+	heartbeat, err := conf.FindHeartBeat()
+	if err != nil {
+		return false, err
+	}
+	c.HEARTBEAT_TIMER = heartbeat
 
 	return recovered, nil
 }
@@ -791,6 +799,7 @@ func (c *Controller) createNewAgent(port string, nodeID string) (*protocol.Agent
 		platform.Executable("agent"),
 		"--port", port,
 		"--nodeID", nodeID,
+		"--heartbeat", c.HEARTBEAT_TIMER,
 	)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -989,6 +998,7 @@ func (c *Controller) createNewLoadBalancer(port string) (*protocol.LBalancerInfo
 	cmd := exec.Command(
 		platform.Executable("lb"),
 		"--port", port,
+		"--heartbeat", c.HEARTBEAT_TIMER,
 	)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

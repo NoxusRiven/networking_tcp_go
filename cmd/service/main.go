@@ -21,12 +21,14 @@ func determineService(ms *microservice.Microservice, service_type string) {
 func main() {
 	var port int
 	var service_type string
+	var heartbeat uint64
 
 	flag.IntVar(&port, "port", 10001, "Port that will be used by service")
 	flag.StringVar(&service_type, "type", "error", "Type of service intended to run")
+	flag.Uint64Var(&heartbeat, "heartbeat", 5, "Heartbeat frequency in SECONDS")
 	flag.Parse()
 
-	ms, err := microservice.NewMicroservice(fmt.Sprintf(":%d", port))
+	ms, err := microservice.NewMicroservice(fmt.Sprintf(":%d", port), uint8(heartbeat))
 	if err != nil {
 		fmt.Println("Error while creating ms", err)
 	}
