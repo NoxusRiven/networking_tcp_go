@@ -426,8 +426,8 @@ func (a *Agent) ReceiveHeartBeat(msg protocol.Message, conn *protocol.Connection
 			log["console"].Error("Unable to parse string to int %v", msg.Content)
 		}
 		ms.Mu.Lock()
-		ms.Base.CurrentLoad.UpdateValue(uint32(val))
-		log["console"].Debug("Current ms load: %v", ms.Base.CurrentLoad.GetValue())
+		ms.Base.CurrentLoadCounter.UpdateValue(uint32(val))
+		log["console"].Debug("Current ms load: %v", ms.Base.CurrentLoadCounter.GetValue())
 
 		ms.Base.LastHeartbeat = time.Now()
 		ms.Base.Status = protocol.Healthy

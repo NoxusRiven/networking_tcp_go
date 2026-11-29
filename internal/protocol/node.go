@@ -17,7 +17,9 @@ type NodeStatus int
 const (
 	Healthy NodeStatus = iota
 	Unhealthy
+
 	Busy
+
 	Unknown
 )
 
@@ -38,11 +40,11 @@ type NodeBase struct {
 	LastHeartbeat time.Time
 	Status        NodeStatus
 
-	CurrentLoad utils.Counter
+	CurrentLoadCounter utils.Counter
 }
 
 func (n *NodeBase) IsLoadStable() bool {
-	return n.CurrentLoad.GetValue() < MAX_NODE_LOAD
+	return n.CurrentLoadCounter.GetValue() < MAX_NODE_LOAD
 }
 
 func (n *NodeBase) MarkAsHealthy(busyOverride bool) {

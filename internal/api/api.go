@@ -314,7 +314,7 @@ func (api *APIGateway) syncLoadBalancers(msg protocol.Message) error {
 		return logger.StrToError(log, "Requested message: %v, error generated: %v", msg, err)
 	}
 
-	log["console"].Debug("Converted json into lb list")
+	log["console"].Test("Converted json into lb list of size %v", len(lbList))
 
 	existingByID := make(map[string]*protocol.LBalancerInfo)
 	for _, l := range api.lbInfo {
@@ -325,10 +325,19 @@ func (api *APIGateway) syncLoadBalancers(msg protocol.Message) error {
 	skip := make([]bool, len(lbList))
 
 	for i, lb := range lbList {
-		log["console"].Debug("LB: %s:%s, ID: %s", lb.Base.Host, lb.Base.Port, lb.Base.ID)
+		log["console"].Test("SyncLoadbalancers - LB: %s:%s, ID: %s", lb.Base.Host, lb.Base.Port, lb.Base.ID)
 
 		if hasLB {
-			if existingLb, exists := existingByID[lb.Base.ID]; exists {
+			if _, exists := existingByID[lb.Base.ID]; exists {
+				//find lb in api
+				lbConns := api.lbConn[lb.Base.ID]
+				if len(lbConns) <= 0 {
+					log["console"].Error("SyncLoadBalancers - lbConns count is not higher then 0 for lb ID: %v", lb.Base.ID)
+					continue
+				}
+				lbConnID := lbConns[0].ID
+				existingLb := api.lbInfo[lbConnID]
+
 				//change fields
 				existingLb.Base.ID = lb.Base.ID
 				existingLb.Base.NodeID = lb.Base.NodeID
@@ -338,14 +347,15 @@ func (api *APIGateway) syncLoadBalancers(msg protocol.Message) error {
 				existingLb.Base.Status = lb.Base.Status
 
 				skip[i] = true
-				log["console"].Debug("Updated existing LB data for ID: %s", lb.Base.ID)
+				log["console"].Test("Updated existing LB data %v", api.lbInfo[lbConnID])
+				log["console"].Test("lb status: %v", api.lbInfo[lbConnID].Base.Status)
 			}
 		}
 	}
 
 	for i, lb := range lbList {
 		if !skip[i] {
-			log["console"].Debug("Connecting to new LB: %s:%s, ID: %s", lb.Base.Host, lb.Base.Port, lb.Base.ID)
+			log["console"].Test("Connecting to new LB: %s:%s, ID: %s", lb.Base.Host, lb.Base.Port, lb.Base.ID)
 			api.handleConnectionToLB(lb)
 		}
 	}
@@ -469,8 +479,6 @@ func (api *APIGateway) handleClient(cliConn *protocol.Connection) {
 		return
 	}
 
-	log["console"].Info("Succesfull handshake with client - messages will be encrypted, aes: %v", cliAes)
-
 	for {
 		cliRequest, err := protocol.Receive(cliConn.RW.Reader)
 		if err != nil {
@@ -537,25 +545,6 @@ func (api *APIGateway) handleClient(cliConn *protocol.Connection) {
 			}
 		}
 
-		// //! temporary delete later
-		// code := protocol.SUCCESS
-
-		// if err != nil {
-		// 	data = err.Error()
-		// 	code = protocol.ERROR
-		// }
-
-		// response := protocol.Message{
-		// 	ID:      cliRequest.ID,
-		// 	Type:    cliRequest.Type,
-		// 	Code:    code,
-		// 	Content: data,
-		// }
-		// err = protocol.Send(cliConn.RW.Writer, response)
-		// if err != nil {
-		// 	log["console"].Error("Error while sending response to client: %v", err)
-		// 	return
-		// }
 	}
 
 }
@@ -566,13 +555,16 @@ func (api *APIGateway) findLbForRequest(request protocol.Message) *protocol.LBal
 	log["console"].Debug("Request type str: %v", string(request.Type))
 	var lb *protocol.LBalancerInfo
 	for _, lbInf := range api.lbInfo {
+		//check if current lb has requested ms, and if it is healthy
 		if _, ok := lbInf.Microservices[protocol.ServiceType(request.Type)]; ok && lbInf.Base.Status == protocol.Healthy {
-			lb = lbInf
-			break
+			//set first value and check if next has lower current load
+			if lb == nil || lbInf.Base.CurrentLoadCounter.GetValue() < lb.Base.CurrentLoadCounter.GetValue() {
+				lb = lbInf
+			}
 		}
 	}
 
-	log["console"].Debug("Found lb :%v", lb)
+	log["console"].Test("Found lb :%v", lb)
 
 	if lb == nil {
 		respChan, err := api.controllerConn.SendRequestChan(protocol.Message{

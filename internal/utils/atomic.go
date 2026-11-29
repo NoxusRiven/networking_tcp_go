@@ -1,25 +1,28 @@
 package utils
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"sync/atomic"
 )
 
+// ############################## COUNTER #############################
 type Counter struct {
-	val atomic.Uint32
+	Val atomic.Uint32
 }
 
+// ############################## METHODS #############################
 func (c *Counter) GetValue() uint32 {
-	return c.val.Load()
+	return c.Val.Load()
 }
 
 func (c *Counter) UpdateValue(new uint32) {
-	c.val.Swap(new)
+	c.Val.Swap(new)
 }
 
 func (c *Counter) IncValue() {
-	c.val.Add(1)
+	c.Val.Add(1)
 }
 
 func (c *Counter) DecValue() error {
@@ -30,7 +33,7 @@ func (c *Counter) DecValue() error {
 			return fmt.Errorf("Node: Trying to decrement current load when it's value is 0")
 		}
 		next := current - 1
-		if c.val.CompareAndSwap(current, next) {
+		if c.Val.CompareAndSwap(current, next) {
 			return nil
 		}
 
@@ -38,6 +41,26 @@ func (c *Counter) DecValue() error {
 	}
 
 }
+
+// ############################## METHODS #############################
+
+// ############################## JSON IMPLEMENTATION ##############################
+func (c *Counter) MarshalJSON() ([]byte, error) {
+	return json.Marshal(c.Val.Load())
+}
+
+func (c *Counter) UnmarshalJSON(data []byte) error {
+	var v uint32
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	c.Val.Store(v)
+	return nil
+}
+
+//############################## JSON IMPLEMENTATION ##############################
+
+// ############################## COUNTER #############################
 
 type IntSize uint8
 

@@ -234,8 +234,8 @@ func (c *Controller) updateAndHandleLoadCounter(lb *protocol.LBalancerInfo, load
 		log["console"].Error("Unable to parse string to int %v", loadCounter)
 	}
 
-	lb.Base.CurrentLoad.UpdateValue(uint32(val))
-	log["console"].Debug("Current lb load: %v", lb.Base.CurrentLoad.GetValue())
+	lb.Base.CurrentLoadCounter.UpdateValue(uint32(val))
+	log["console"].Debug("Current lb load: %v", lb.Base.CurrentLoadCounter.GetValue())
 
 	//check if lb load isnt to big and if it is already marked as busy before entering scole
 	if !lb.Base.IsLoadStable() {
@@ -355,34 +355,41 @@ func (c *Controller) AsyncEvent(msg protocol.Message, conn *protocol.Connection)
 
 func (c *Controller) handleCreate(msg protocol.Message) protocol.Message {
 	//first check if for some reason api doesnt know lb with this ms exists
-	var lb *protocol.LBalancerInfo = nil
-	mServices, ok := c.Microservices[protocol.ServiceType(msg.Content)]
+	// 	var lb *protocol.LBalancerInfo = nil
+	// 	mServices, ok := c.Microservices[protocol.ServiceType(msg.Content)]
 
-	//TODO: take first one, later do load
-	if ok {
-		log["console"].Debug("Found services that api though didnt existed")
-		ms := mServices[0]
-		for _, l := range c.LbInfo {
-			if l.Base.NodeID == ms.Base.NodeID {
-				lb = l
-				break
-			}
-		}
+	// 	//TODO: take first one, later do load
+	// 	if ok {
+	// 		ms := mServices[0]
+	// 		for _, l := range c.LbInfo {
+	// 			if l.Base.NodeID == ms.Base.NodeID && l.Base.Status == protocol.Healthy {
+	// 				lb = l
+	// 				break
+	// 			}
+	// 		}
 
-		lbJson, err := json.ToJSON(lb)
-		code := protocol.SUCCESS
-		if err != nil {
-			lbJson = err.Error()
-			code = protocol.ERROR
-		}
+	// 		if lb == nil {
+	// 			goto skip
+	// 		}
 
-		return protocol.Message{
-			ID:      msg.ID,
-			Type:    protocol.UPDATE,
-			Code:    code,
-			Content: lbJson,
-		}
-	}
+	// 		log["console"].Debug("Found services that api though didnt existed")
+
+	// 		lbJson, err := json.ToJSON(lb)
+	// 		code := protocol.SUCCESS
+	// 		if err != nil {
+	// 			lbJson = err.Error()
+	// 			code = protocol.ERROR
+	// 		}
+
+	// 		return protocol.Message{
+	// 			ID:      msg.ID,
+	// 			Type:    protocol.UPDATE,
+	// 			Code:    code,
+	// 			Content: lbJson,
+	// 		}
+	// 	}
+
+	// skip:
 
 	// api gateway asks controller to create new service based on user request
 	_, lb, err := c.createNewService(protocol.ServiceType(msg.Content))
@@ -1183,8 +1190,12 @@ func (c *Controller) createNewService(serviceType protocol.ServiceType) (*protoc
 				lb = l
 				break
 			} else {
-				return nil, nil, logger.StrToError(log, "Found matching lb but is Unhealthy")
+				log["console"].Info("Found matching lb but isn't Healthy ID: %v", l.Base.ID)
 			}
+		}
+
+		if lb == nil {
+			return nil, nil, logger.StrToError(log, "No healthy lb found")
 		}
 	}
 	c.mu.RUnlock()

@@ -41,7 +41,7 @@ const (
 	UNKNOWN MessageType = "UNKNOWN"
 )
 
-type CodeType int
+type CodeType uint16
 
 const (
 	INFO    CodeType = 100
@@ -50,14 +50,14 @@ const (
 )
 
 type Message struct {
-	ID string `json:"ID"`
-	//SessionID    string      `json:"sessionID,omitempty"`
-	//ConnectionID string      `json:"connectionID,omitempty"`
-	Type     MessageType `json:"type"`
-	Sender   string      `json:"sender,omitempty"`
-	IsStream bool        `json:"isStream,omitempty"`
-	Code     CodeType    `json:"code,omitempty"`
-	Content  string      `json:"content,omitempty"`
+	ID   string      `json:"ID"`
+	Type MessageType `json:"type"`
+	Code CodeType    `json:"code,omitempty"`
+
+	Sender   string `json:"sender,omitempty"`
+	IsStream bool   `json:"isStream,omitempty"`
+
+	Content string `json:"content,omitempty"`
 
 	Keys crypto.KeyPayload `json:"keys,omitempty"`
 }
