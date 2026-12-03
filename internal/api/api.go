@@ -14,6 +14,7 @@ import (
 	"networking/tcp/internal/logger"
 	"networking/tcp/internal/protocol"
 	"os"
+	"sync"
 	"time"
 )
 
@@ -52,6 +53,8 @@ type APIGateway struct {
 	lbConn map[string][]*protocol.Connection
 
 	requestChannelMap map[string]chan *MessageExchange
+
+	mu sync.Mutex
 
 	privKey *rsa.PrivateKey
 }
@@ -298,10 +301,12 @@ func (api *APIGateway) handleConnectionToLB(lb *protocol.LBalancerInfo) {
 		//successfully connected to lb, now map them to thier data structures
 		log["console"].Debug("Response from loadbalancer %s:%s on conn(ID-%s, LocAddr-%s): %v", lb.Base.Host, lb.Base.Port, conn.ID, conn.Nc.LocalAddr(), resp)
 
+		api.mu.Lock()
 		if !okConn {
 			api.lbInfo[conn.ID] = lb
 			api.lbConn[lb.Base.ID] = append(api.lbConn[lb.Base.ID], conn)
 		}
+		api.mu.Unlock()
 
 		go api.messageWorker(conn)
 	}
@@ -363,7 +368,9 @@ func (api *APIGateway) syncLoadBalancers(msg protocol.Message) error {
 }
 
 func (api *APIGateway) messageWorker(conn *protocol.Connection) {
+	api.mu.Lock()
 	lb := api.lbInfo[conn.ID]
+	api.mu.Unlock()
 
 	for msgEx := range api.requestChannelMap[lb.Base.ID] {
 		_, ok := api.lbInfo[conn.ID]

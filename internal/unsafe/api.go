@@ -356,20 +356,24 @@ func (api *APIGateway) handleClient(cliConn *protocol.Connection) {
 			response: make(chan protocol.Message, 8),
 		}
 
-		serviceTypeStr := cliRequest.Type
-		v, err, _ := api.createGroup.Do(string(serviceTypeStr), func() (any, error) {
-			lb := api.findLbForRequest(cliRequest)
-			if lb == nil {
-				return nil, fmt.Errorf("Unable to find loadbalancer for %v", serviceTypeStr)
-			}
+		// serviceTypeStr := cliRequest.Type
+		// v, err, _ := api.createGroup.Do(string(serviceTypeStr), func() (any, error) {
+		// 	lb := api.findLbForRequest(cliRequest)
+		// 	if lb == nil {
+		// 		return nil, fmt.Errorf("Unable to find loadbalancer for %v", serviceTypeStr)
+		// 	}
 
-			return lb, nil
-		})
-		if err != nil {
-			log["console"].Error("Find lb create group: %v", err)
+		// 	return lb, nil
+		// })
+		// if err != nil {
+		// 	log["console"].Error("Find lb create group: %v", err)
+		// 	return
+		// }
+		// lb := v.(*protocol.LBalancerInfo)
+		lb := api.findLbForRequest(cliRequest)
+		if lb == nil {
 			return
 		}
-		lb := v.(*protocol.LBalancerInfo)
 
 		api.requestChannelMap[lb.Base.ID] <- reqPool
 
@@ -400,16 +404,12 @@ func (api *APIGateway) findLbForRequest(request protocol.Message) *protocol.LBal
 	//TODO: later make better logic for choosing lb
 
 	log["console"].Debug("Request type str: %v", string(request.Type))
-	log["console"].Test("Api lb list size %v", len(api.lbInfo))
 	var lb *protocol.LBalancerInfo
 	for _, lbInf := range api.lbInfo {
-		log["console"].Test("lb %v", lbInf)
 		//check if current lb has requested ms, and if it is healthy
 		if _, ok := lbInf.Microservices[protocol.ServiceType(request.Type)]; ok && lbInf.Base.Status == protocol.Healthy {
 			//set first value and check if next has lower current load
-			log["console"].Test("Hearly lb matching service %v", lbInf)
 			if lb == nil || lbInf.Base.CurrentLoadCounter.GetValue() < lb.Base.CurrentLoadCounter.GetValue() {
-				log["console"].Test("Set result lb %v", lbInf)
 				lb = lbInf
 			}
 		}
