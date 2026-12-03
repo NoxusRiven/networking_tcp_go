@@ -43,8 +43,8 @@ func main() {
 
 	//use flags to get data to api like address
 
-	api_gateway := createAPI(conf)
-	//api_gateway_unsafe := createApiUnsafe()
+	//api_gateway := createAPI(conf)
+	api_gateway_unsafe := createApiUnsafe()
 
 	addr, err := conf.FindAddrByNodeName(config.CONTROLLER_CONF)
 	if err != nil {
@@ -52,7 +52,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	err = api_gateway.Start(addr)
+	err = api_gateway_unsafe.Start(addr)
 	if err != nil {
 		fmt.Println("Error:", err)
 		os.Exit(1)

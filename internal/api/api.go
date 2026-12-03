@@ -597,7 +597,7 @@ func (api *APIGateway) findLbForRequest(request protocol.Message) *protocol.LBal
 		}
 
 		//if no lb conns are present connect to new found lb
-		if len(api.lbConn) == 0 || len(api.lbInfo) == 0 {
+		if len(api.lbConn[lbUpdate.Base.ID]) == 0 || len(api.lbInfo) == 0 {
 			api.handleConnectionToLB(lbUpdate)
 		}
 

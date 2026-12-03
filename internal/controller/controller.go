@@ -14,11 +14,15 @@ import (
 	"os/exec"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 )
 
 const (
 	CACHE_FILE = "controller.cache.json"
+	DEBUG_FILE = "state.json"
 )
 
 var log logger.Loggers = logger.NewLoggers(
@@ -46,6 +50,8 @@ type Controller struct {
 
 	HEARTBEAT_TIMER string
 
+	CURR_MS_PORT uint32
+
 	currentNodeID string
 
 	listener net.Listener
@@ -63,7 +69,8 @@ type Controller struct {
 
 	//TODO: store list of available hosts
 
-	mu sync.RWMutex
+	mu          sync.RWMutex
+	createGroup singleflight.Group
 
 	NextID utils.Counter `json:"nextID"` // id tracker of agent and load balancer
 }
@@ -74,8 +81,9 @@ type Controller struct {
 func NewController() *Controller {
 
 	return &Controller{
-		AgentInfo:  make(map[string]*protocol.AgentInfo),
-		agentsConn: make(map[string]*protocol.Connection),
+		CURR_MS_PORT: 20000,
+		AgentInfo:    make(map[string]*protocol.AgentInfo),
+		agentsConn:   make(map[string]*protocol.Connection),
 
 		LbInfo: make(map[string]*protocol.LBalancerInfo),
 		lbConn: make(map[string]*protocol.Connection),
@@ -146,7 +154,7 @@ func (c *Controller) run() error {
 
 	go c.acceptConnection()
 
-	//go c.cacheStateToFile()
+	go c.saveStateToFile()
 
 	return nil
 }
@@ -183,7 +191,7 @@ func (c *Controller) Register(conn *protocol.Connection, connType protocol.Conne
 	case protocol.ConnLB:
 		c.lbConn[nodeID] = conn
 	default:
-		log["console"].Error("Not able to register node ", connType)
+		log["console"].Error("Not able to register node %v", connType)
 		conn = nil
 	}
 
@@ -240,6 +248,7 @@ func (c *Controller) updateAndHandleLoadCounter(lb *protocol.LBalancerInfo, load
 	val, err := strconv.ParseUint(loadCounter, 10, 64)
 	if err != nil {
 		log["console"].Error("Unable to parse string to int %v", loadCounter)
+		return
 	}
 
 	lb.Base.CurrentLoadCounter.UpdateValue(uint32(val))
@@ -252,29 +261,21 @@ func (c *Controller) updateAndHandleLoadCounter(lb *protocol.LBalancerInfo, load
 
 			lb.Base.Status = protocol.Busy
 
-			val := c.lbPortCount.GetValue() + uint32(c.BASE_PORT_LBALANCER)
-			c.lbPortCount.IncValue()
-
-			go func() {
-				lbNew, err := c.createNewLoadBalancer(fmt.Sprintf("%d", val))
-				if err != nil {
-					log["console"].Error("Create loadbalancer: %v", err)
-					return
-				}
-
-				lbNew.Base.NodeID = c.currentNodeID
-
-				log["console"].Test("Lbs before api sync %v", len(c.LbInfo))
-
-				if err = c.syncWithAPI(); err != nil {
-					log["console"].Error("Sync with API: %v", err)
-					return
-				}
-			}()
+			if err = c.syncWithAPI(); err != nil {
+				log["console"].Error("Sync with API: %v", err)
+				return
+			}
 		}
-	} else {
+	} else if lb.Base.IsLoadStable() && lb.Base.Status != protocol.Healthy {
+		//this is a copy of updating heartbeat but neccesery to make sure
 		lb.Base.MarkAsHealthy(true)
+
+		if err = c.syncWithAPI(); err != nil {
+			log["console"].Error("Sync with API: %v", err)
+			return
+		}
 	}
+
 }
 
 func (c *Controller) ReceiveHeartBeat(msg protocol.Message, conn *protocol.Connection) {
@@ -326,7 +327,7 @@ func (c *Controller) AsyncEvent(msg protocol.Message, conn *protocol.Connection)
 			json, err := json.ToJSON(msData)
 			if err != nil {
 				errStr := fmt.Sprintf("To Json: %s", err)
-				log["console"].Error(errStr)
+				log["console"].Error("%v", errStr)
 				response = protocol.Message{
 					ID:      msg.ID,
 					Type:    msg.Type,
@@ -346,7 +347,7 @@ func (c *Controller) AsyncEvent(msg protocol.Message, conn *protocol.Connection)
 
 	default:
 		errStr := fmt.Sprintf("Unsupported NodeAsyncEvent type: %s", msg.Type)
-		log["console"].Error(errStr)
+		log["console"].Error("%v", errStr)
 		response = protocol.Message{
 			ID:      msg.ID,
 			Type:    msg.Type,
@@ -399,46 +400,58 @@ func (c *Controller) handleCreate(msg protocol.Message) protocol.Message {
 
 	// skip:
 
-	// api gateway asks controller to create new service based on user request
-	_, lb, err := c.createNewService(protocol.ServiceType(msg.Content))
+	//
+	serviceTypeStr := msg.Content
+	//securing case when api gets n amount of clients in the same time, to not create n times
+	//of unnecessery loadbalancers/services
+	v, err, _ := c.createGroup.Do(serviceTypeStr, func() (any, error) {
+		// api gateway asks controller to create new service based on user request
+		_, lb, err := c.createNewService(protocol.ServiceType(serviceTypeStr))
+		if err != nil {
+			return nil, err
+		}
 
+		lbJson, err := json.ToJSON(lb)
+		if err != nil {
+			return nil, err
+		}
+
+		return lbJson, nil
+	})
 	if err != nil {
-		log["console"].Error("Error creating service: %v", err)
+		log["console"].Error("Error creating new service: %v", err)
 		return protocol.Message{
 			ID:      msg.ID,
 			Type:    protocol.CREATE,
 			Code:    protocol.ERROR,
 			Content: err.Error(),
 		}
-	} else {
+	}
 
-		lbJson, err := json.ToJSON(lb)
-		code := protocol.SUCCESS
-		if err != nil {
-			lbJson = err.Error()
-			code = protocol.ERROR
-		}
-
-		//update api lb data
-		return protocol.Message{
-			ID:      msg.ID,
-			Type:    protocol.UPDATE,
-			Code:    code,
-			Content: lbJson,
-		}
+	//update api lb data
+	return protocol.Message{
+		ID:      msg.ID,
+		Type:    protocol.UPDATE,
+		Code:    protocol.SUCCESS,
+		Content: v.(string),
 	}
 
 }
 
 func (c *Controller) watchHealth(connID string) {
 
-	//! DO NOT SET DELAY LOWER THEN 5 sec - infinite unhealthy cykle
-	allowedDelay := 6 * time.Second
+	hbTimer, err := strconv.ParseUint(c.HEARTBEAT_TIMER, 10, 8)
+	if err != nil {
+		log["console"].Error("Error parsing HEARTBEAT_TIMER %v", err)
+		return
+	}
+	//! DO NOT SET DELAY LOWER THEN heartbeat timer - infinite unhealthy cykle
+	allowedDelay := time.Duration(hbTimer*2) * time.Second
 
 	if lb, ok := c.LbInfo[connID]; ok {
 		for {
 			timestamp := lb.Base.LastHeartbeat
-			if time.Since(timestamp) > allowedDelay {
+			if time.Since(timestamp) > allowedDelay && lb.Base.Status != protocol.Unhealthy {
 				lb.Base.Status = protocol.Unhealthy
 				log["console"].Debug("Lb %v has status UNHEALTHY", lb.Base.ID)
 
@@ -446,12 +459,12 @@ func (c *Controller) watchHealth(connID string) {
 				return
 			}
 
-			time.Sleep(1 * time.Second)
+			time.Sleep(200 * time.Millisecond)
 		}
 	} else if agent, ok := c.AgentInfo[connID]; ok {
 		for {
 			timestamp := agent.Base.LastHeartbeat
-			if time.Since(timestamp) > allowedDelay {
+			if time.Since(timestamp) > allowedDelay && agent.Base.Status != protocol.Unhealthy {
 				agent.Base.Status = protocol.Unhealthy
 				log["console"].Debug("agent %v has status UNHEALTHY", agent.Base.ID)
 
@@ -459,7 +472,7 @@ func (c *Controller) watchHealth(connID string) {
 				return
 			}
 
-			time.Sleep(1 * time.Second)
+			time.Sleep(200 * time.Millisecond)
 		}
 	} else {
 		log["console"].Error("lb nor agent found with connection id: %v", connID)
@@ -520,11 +533,12 @@ func (c *Controller) recoverConnections(conn *protocol.Connection) error {
 }
 
 // TODO!: if cache file is getting corrupted try saving to tmp file then to cache file (keep both files)
-func (c *Controller) cacheStateToFile() {
+func (c *Controller) saveStateToFile() {
 	for {
 		time.Sleep(5 * time.Second)
 
-		file, err := os.OpenFile(CACHE_FILE, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0664)
+		saveFile := DEBUG_FILE
+		file, err := os.OpenFile(saveFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0664)
 		if err != nil {
 			log["console"].Error("Opening file: %v", err)
 			return
@@ -550,7 +564,7 @@ func (c *Controller) cacheStateToFile() {
 		}
 		file.Close()
 
-		log["console"].Debug("Succesfully written %v to file %v", size, CACHE_FILE)
+		log["console"].Debug("Succesfully written %v to file %v", size, saveFile)
 
 	}
 }
@@ -686,7 +700,7 @@ func (c *Controller) handleConnection(nc net.Conn) {
 
 	if msg.Type != protocol.HELLO {
 		errMsg := "expected Handshake with type HELLO"
-		log["console"].Error(errMsg)
+		log["console"].Error("%v", errMsg)
 		response = protocol.Message{
 			ID:      msg.ID,
 			Code:    protocol.ERROR,
@@ -713,7 +727,7 @@ func (c *Controller) handleConnection(nc net.Conn) {
 
 	} else {
 		errMsg := fmt.Sprintf("Unknow Node connected %v", msg)
-		log["console"].Error(errMsg)
+		log["console"].Error("%v", errMsg)
 		response = protocol.Message{
 			ID:      msg.ID,
 			Code:    protocol.ERROR,
@@ -785,6 +799,16 @@ func (c *Controller) syncWithAPI() error {
 // ################################# API FUNCTIONS ################################
 
 // ################################# AGENT FUNCTIONS ###############################
+func (c *Controller) createAgentExec(port, nodeID string) *exec.Cmd {
+	return exec.Command(
+		platform.Executable("agent"),
+		"--port", port,
+		"--msBasePort", fmt.Sprintf("%d", c.CURR_MS_PORT),
+		"--nodeID", nodeID,
+		"--heartbeat", c.HEARTBEAT_TIMER,
+	)
+}
+
 func (c *Controller) GetNextNodeID() uint32 {
 	c.NextID.IncValue()
 	return c.NextID.GetValue()
@@ -794,13 +818,9 @@ func (c *Controller) GetNextNodeID() uint32 {
 // Agent binary must accept --host and --port flags (e.g. ./agent --host localhost --port 10001).
 func (c *Controller) createNewAgent(port string, nodeID string) (*protocol.AgentInfo, error) {
 	id := fmt.Sprintf("%d", c.GetNextNodeID())
+	defer atomic.AddUint32(&c.CURR_MS_PORT, 10000)
 
-	cmd := exec.Command(
-		platform.Executable("agent"),
-		"--port", port,
-		"--nodeID", nodeID,
-		"--heartbeat", c.HEARTBEAT_TIMER,
-	)
+	cmd := c.createAgentExec(port, nodeID)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
@@ -957,10 +977,7 @@ func (c *Controller) restartAgent(agent *protocol.AgentInfo) {
 	}
 
 newAgent:
-	cmd := exec.Command(
-		platform.Executable("agent"),
-		"--port", agent.Base.Port,
-	)
+	cmd := c.createAgentExec(agent.Base.Port, agent.Base.NodeID)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
@@ -992,14 +1009,18 @@ newAgent:
 // ################################# AGENT FUNCTIONS ###################################
 
 // ################################ LOAD BALANCER FUNCTIONS ###################################
-func (c *Controller) createNewLoadBalancer(port string) (*protocol.LBalancerInfo, error) {
-	id := fmt.Sprintf("%d", c.GetNextNodeID())
-
-	cmd := exec.Command(
+func (c *Controller) createLbExec(port string) *exec.Cmd {
+	return exec.Command(
 		platform.Executable("lb"),
 		"--port", port,
 		"--heartbeat", c.HEARTBEAT_TIMER,
 	)
+}
+
+func (c *Controller) createNewLoadBalancer(port string) (*protocol.LBalancerInfo, error) {
+	id := fmt.Sprintf("%d", c.GetNextNodeID())
+
+	cmd := c.createLbExec(port)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
@@ -1205,7 +1226,10 @@ func (c *Controller) createNewService(serviceType protocol.ServiceType) (*protoc
 		}
 
 		if lb == nil {
-			return nil, nil, logger.StrToError(log, "No healthy lb found")
+			log["console"].Info("No healthy lb found, creating new one")
+			lb, err = c.createNewLoadBalancer(fmt.Sprintf("%d", c.BASE_PORT_LBALANCER+uint16(c.lbPortCount.GetValue())))
+			c.lbPortCount.IncValue()
+			lb.Base.NodeID = c.currentNodeID
 		}
 	}
 	c.mu.RUnlock()

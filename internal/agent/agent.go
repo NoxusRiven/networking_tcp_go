@@ -24,9 +24,7 @@ var log logger.Loggers = logger.NewLoggers(
 	),
 )
 
-const (
-	BASE_PORT_MS uint16 = 20000
-)
+const ()
 
 type Agent struct {
 	nodeID string
@@ -51,7 +49,7 @@ type Agent struct {
 }
 
 // TODO: handle getting free port and communicating it to controller
-func NewAgent(lisPort string, nodeID string, heartBeat uint8) (*Agent, error) {
+func NewAgent(lisPort string, basePort uint16, nodeID string, heartBeat uint8) (*Agent, error) {
 	//listen, err := net.Listen("tcp", ":0")
 	listen, err := net.Listen("tcp", lisPort)
 	if err != nil {
@@ -63,7 +61,7 @@ func NewAgent(lisPort string, nodeID string, heartBeat uint8) (*Agent, error) {
 		listener:       listen,
 		msInfo:         make(map[string]*protocol.MsInfo),
 		msConn:         make(map[string]*protocol.Connection),
-		nextPortCount:  BASE_PORT_MS,
+		nextPortCount:  basePort,
 		heartBeatTimer: heartBeat,
 	}, nil
 

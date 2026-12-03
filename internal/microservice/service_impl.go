@@ -35,14 +35,14 @@ func (ping *PingService) HandleRequest(request protocol.Message) {
 	log["console"].Debug("sending response to lb %v", response)
 	err := protocol.Send(ping.Fields.Parent.LbConn.RW.Writer, response)
 	if err != nil {
-		log["console"].Error("sending response error %w", err)
+		log["console"].Error("sending response error %v", err)
 		return
 	}
 }
 
 func (idle *IdleService) HandleRequest(request protocol.Message) {
 	//for now pre defined
-	n := 20
+	n := 10
 
 	//sending work n times
 	for i := 0; i < n; i++ {
@@ -54,9 +54,11 @@ func (idle *IdleService) HandleRequest(request protocol.Message) {
 			Content:  strconv.Itoa(i),
 		}
 
+		idle.Fields.Parent.LbConn.Mu.Lock()
 		err := protocol.Send(idle.Fields.Parent.LbConn.RW.Writer, response)
+		idle.Fields.Parent.LbConn.Mu.Unlock()
 		if err != nil {
-			log["console"].Error("sending response error %w", err)
+			log["console"].Error("sending response error %v", err)
 			return
 		}
 
@@ -70,9 +72,11 @@ func (idle *IdleService) HandleRequest(request protocol.Message) {
 	}
 
 	log["console"].Debug("sending response to lb %v", response)
+	idle.Fields.Parent.LbConn.Mu.Lock()
 	err := protocol.Send(idle.Fields.Parent.LbConn.RW.Writer, response)
+	idle.Fields.Parent.LbConn.Mu.Unlock()
 	if err != nil {
-		log["console"].Error("sending response error %w", err)
+		log["console"].Error("sending response error %v", err)
 		return
 	}
 }

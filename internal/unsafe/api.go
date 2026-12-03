@@ -20,7 +20,10 @@ import (
 	"networking/tcp/internal/logger"
 	"networking/tcp/internal/protocol"
 	"os"
+	"sync"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 )
 
 var log = logger.NewLoggers(
@@ -32,7 +35,7 @@ var log = logger.NewLoggers(
 )
 
 /**
-*TODO: make api do inteligent loadbalancing loadbalancers (prolly by load)
+*TODO: make thread safe request for creating same lb
  */
 
 const (
@@ -58,6 +61,9 @@ type APIGateway struct {
 	lbConn map[string][]*protocol.Connection
 
 	requestChannelMap map[string]chan *MessageExchange
+
+	mu          sync.Mutex
+	createGroup singleflight.Group
 
 	privKey *rsa.PrivateKey
 }
@@ -217,10 +223,12 @@ func (api *APIGateway) handleConnectionToLB(lb *protocol.LBalancerInfo) {
 		//successfully connected to lb, now map them to thier data structures
 		log["console"].Debug("Response from loadbalancer %s:%s on conn(ID-%s, LocAddr-%s): %v", lb.Base.Host, lb.Base.Port, conn.ID, conn.Nc.LocalAddr(), resp)
 
+		api.mu.Lock()
 		if !okConn {
 			api.lbInfo[conn.ID] = lb
 			api.lbConn[lb.Base.ID] = append(api.lbConn[lb.Base.ID], conn)
 		}
+		api.mu.Unlock()
 
 		go api.messageWorker(conn)
 	}
@@ -282,9 +290,13 @@ func (api *APIGateway) syncLoadBalancers(msg protocol.Message) error {
 }
 
 func (api *APIGateway) messageWorker(conn *protocol.Connection) {
+	api.mu.Lock()
 	lb := api.lbInfo[conn.ID]
+	api.mu.Unlock()
 
 	for msgEx := range api.requestChannelMap[lb.Base.ID] {
+		// conn.Mu.Lock()
+		// defer conn.Mu.Unlock()
 		_, ok := api.lbInfo[conn.ID]
 		if !ok {
 			log["console"].Debug("None existant connection conn =  - stopping messageWroker\n")
@@ -344,10 +356,20 @@ func (api *APIGateway) handleClient(cliConn *protocol.Connection) {
 			response: make(chan protocol.Message, 8),
 		}
 
-		lb := api.findLbForRequest(cliRequest)
-		if lb == nil {
+		serviceTypeStr := cliRequest.Type
+		v, err, _ := api.createGroup.Do(string(serviceTypeStr), func() (any, error) {
+			lb := api.findLbForRequest(cliRequest)
+			if lb == nil {
+				return nil, fmt.Errorf("Unable to find loadbalancer for %v", serviceTypeStr)
+			}
+
+			return lb, nil
+		})
+		if err != nil {
+			log["console"].Error("Find lb create group: %v", err)
 			return
 		}
+		lb := v.(*protocol.LBalancerInfo)
 
 		api.requestChannelMap[lb.Base.ID] <- reqPool
 
@@ -378,11 +400,18 @@ func (api *APIGateway) findLbForRequest(request protocol.Message) *protocol.LBal
 	//TODO: later make better logic for choosing lb
 
 	log["console"].Debug("Request type str: %v", string(request.Type))
+	log["console"].Test("Api lb list size %v", len(api.lbInfo))
 	var lb *protocol.LBalancerInfo
 	for _, lbInf := range api.lbInfo {
+		log["console"].Test("lb %v", lbInf)
+		//check if current lb has requested ms, and if it is healthy
 		if _, ok := lbInf.Microservices[protocol.ServiceType(request.Type)]; ok && lbInf.Base.Status == protocol.Healthy {
-			lb = lbInf
-			break
+			//set first value and check if next has lower current load
+			log["console"].Test("Hearly lb matching service %v", lbInf)
+			if lb == nil || lbInf.Base.CurrentLoadCounter.GetValue() < lb.Base.CurrentLoadCounter.GetValue() {
+				log["console"].Test("Set result lb %v", lbInf)
+				lb = lbInf
+			}
 		}
 	}
 
@@ -408,7 +437,7 @@ func (api *APIGateway) findLbForRequest(request protocol.Message) *protocol.LBal
 
 		//api.update
 		if resp.Type != protocol.UPDATE {
-			log["console"].Error("Controller responded with type %d to  request for creating %v ms, response: %v", resp.Type, request.Content, resp)
+			log["console"].Error("Controller responded with type %v to  request for creating %v ms, response: %v", resp.Type, request.Content, resp)
 			return nil
 		}
 
@@ -467,7 +496,7 @@ func (api *APIGateway) HandShake(conn *protocol.Connection) {
 		go api.messageWorker(conn)
 	case "CONTROLLER":
 		if resp.Code != protocol.SUCCESS {
-			log["console"].Error("Controller %s:%s responsed with ", resp)
+			log["console"].Error("Controller responsed with %v", resp)
 			return
 		}
 

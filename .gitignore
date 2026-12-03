@@ -3,6 +3,7 @@
 
 system.config.json
 controller.cache.json
+state.json
 
 /bin/
 

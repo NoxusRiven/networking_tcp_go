@@ -16,6 +16,7 @@ func main() {
 	lb, err := loadbalancer.NewLoadBalancer(fmt.Sprintf(":%d", port), uint8(heartbeat))
 	if err != nil {
 		fmt.Println("Error while creating loadbalancer", err)
+		return
 	}
 
 	lb.Start()

@@ -31,6 +31,7 @@ func main() {
 	ms, err := microservice.NewMicroservice(fmt.Sprintf(":%d", port), uint8(heartbeat))
 	if err != nil {
 		fmt.Println("Error while creating ms", err)
+		return
 	}
 
 	service_type = strings.ToLower(service_type)
