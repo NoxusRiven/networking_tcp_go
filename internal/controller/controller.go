@@ -2,6 +2,7 @@ package controller
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"networking/tcp/internal/config"
 	"networking/tcp/internal/crypto"
@@ -23,6 +24,12 @@ import (
 const (
 	CACHE_FILE = "controller.cache.json"
 	DEBUG_FILE = "state.json"
+)
+
+// Node Load Constanses
+const (
+	desiredState = 0.70
+	maxScaleStep = 3 // max nodes in one step
 )
 
 var log logger.Loggers = logger.NewLoggers(
@@ -156,6 +163,8 @@ func (c *Controller) run() error {
 
 	go c.saveStateToFile()
 
+	go c.monitorSystemLoad()
+
 	return nil
 }
 
@@ -282,14 +291,20 @@ func (c *Controller) ReceiveHeartBeat(msg protocol.Message, conn *protocol.Conne
 	switch msg.Sender {
 	case "AGENT":
 		//! Same as in lb
-		c.updateAgentHeartbeat(conn.ID)
+		if agent, ok := c.AgentInfo[conn.ID]; ok {
+			c.updateAgentHeartbeat(agent)
+
+			c.updateServices(conn.ID, msg)
+		} else {
+			log["console"].Error("Unknown agent in connection: %v", c.agentsConn[agent.Base.ID])
+		}
 	case "LOADBALANCER":
 		if lb, ok := c.LbInfo[conn.ID]; ok {
 			c.updateAndHandleLoadCounter(lb, msg.Content)
 
 			c.updateLBHeartbeat(lb)
 		} else {
-			log["console"].Error("Unknown lb in connection: %v", c.agentsConn[lb.Base.ID])
+			log["console"].Error("Unknown lb in connection: %v", c.lbConn[lb.Base.ID])
 		}
 	}
 }
@@ -363,44 +378,6 @@ func (c *Controller) AsyncEvent(msg protocol.Message, conn *protocol.Connection)
 }
 
 func (c *Controller) handleCreate(msg protocol.Message) protocol.Message {
-	//first check if for some reason api doesnt know lb with this ms exists
-	// 	var lb *protocol.LBalancerInfo = nil
-	// 	mServices, ok := c.Microservices[protocol.ServiceType(msg.Content)]
-
-	// 	//TODO: take first one, later do load
-	// 	if ok {
-	// 		ms := mServices[0]
-	// 		for _, l := range c.LbInfo {
-	// 			if l.Base.NodeID == ms.Base.NodeID && l.Base.Status == protocol.Healthy {
-	// 				lb = l
-	// 				break
-	// 			}
-	// 		}
-
-	// 		if lb == nil {
-	// 			goto skip
-	// 		}
-
-	// 		log["console"].Debug("Found services that api though didnt existed")
-
-	// 		lbJson, err := json.ToJSON(lb)
-	// 		code := protocol.SUCCESS
-	// 		if err != nil {
-	// 			lbJson = err.Error()
-	// 			code = protocol.ERROR
-	// 		}
-
-	// 		return protocol.Message{
-	// 			ID:      msg.ID,
-	// 			Type:    protocol.UPDATE,
-	// 			Code:    code,
-	// 			Content: lbJson,
-	// 		}
-	// 	}
-
-	// skip:
-
-	//
 	serviceTypeStr := msg.Content
 	//securing case when api gets n amount of clients in the same time, to not create n times
 	//of unnecessery loadbalancers/services
@@ -438,6 +415,7 @@ func (c *Controller) handleCreate(msg protocol.Message) protocol.Message {
 
 }
 
+// Checking heartbeat of child nodes
 func (c *Controller) watchHealth(connID string) {
 
 	hbTimer, err := strconv.ParseUint(c.HEARTBEAT_TIMER, 10, 8)
@@ -570,7 +548,7 @@ func (c *Controller) saveStateToFile() {
 }
 
 func (c *Controller) recoverStateFromFile() (bool, error) {
-	//recover data from file
+	// recover data from file
 	fileData, err := os.ReadFile(CACHE_FILE)
 	if err != nil {
 		return true, err
@@ -590,7 +568,7 @@ func (c *Controller) recoverStateFromFile() (bool, error) {
 	c.PORT = prevState.PORT
 	c.Microservices = prevState.Microservices
 
-	//old maps are invalid but nodeInfo is, store old data and make new maps
+	// old maps are invalid but nodeInfo is, store old data and make new maps
 	lbInfo := prevState.LbInfo
 	agentInfo := prevState.AgentInfo
 
@@ -603,15 +581,15 @@ func (c *Controller) recoverStateFromFile() (bool, error) {
 	log["console"].Info("Recovered state from file.")
 	log["console"].Debug("Services: %v\n, Agents: %v\n, Lbs: %v", c.Microservices, agentInfo, lbInfo)
 
-	//connection to api isnt renewed because api will try to connect to controller by itself
+	// connection to api isnt renewed because api will try to connect to controller by itself
 	if err = c.run(); err != nil {
 		return false, err
 	}
 
 	var wg sync.WaitGroup
 
-	//recover state from data
-	//this will create new maps
+	// recover state from data
+	// this will create new maps
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -658,6 +636,177 @@ func (c *Controller) recoverStateFromFile() (bool, error) {
 	}
 
 	return false, nil
+}
+
+// create single instance of every node agent, lb and every type of service
+func (c *Controller) coldStart() error {
+	_, _, err := c.createNewMessageNode()
+	if err != nil {
+		return fmt.Errorf("Unable to cold start message node: %v", err)
+	}
+
+	//create every service type
+	for _, sType := range protocol.AllServiceTypes {
+		if _, _, err := c.createNewService(sType); err != nil {
+			return fmt.Errorf("Unable to cold start service %v: %v", sType, err)
+		}
+	}
+
+	if err := c.syncWithAPI(); err != nil {
+		return fmt.Errorf("Unable to sync with api after cold start :%v", err)
+	}
+
+	return nil
+}
+
+func (c *Controller) monitorLBs() bool {
+	var lbSystemCurrLoad uint32
+	activeLBs := 0
+
+	// gather information about lbs
+	c.mu.RLock()
+	for _, lb := range c.LbInfo {
+		if lb.Base.Status == protocol.Unhealthy {
+			continue
+		}
+		activeLBs++
+		lbSystemCurrLoad += lb.Base.CurrentLoadCounter.GetValue()
+	}
+	c.mu.RUnlock()
+
+	if activeLBs == 0 {
+		return false
+	}
+
+	// apply changes based on system overload
+	lbSystemMaxLoad := activeLBs * protocol.MAX_NODE_LOAD
+	currentState := float64(lbSystemCurrLoad) / float64(lbSystemMaxLoad)
+	var newLBsNeeded int
+	if currentState > desiredState {
+		targetLoadPerLB := float64(protocol.MAX_NODE_LOAD) * desiredState
+		desiredTotalLBs := int(math.Ceil(float64(lbSystemCurrLoad) / targetLoadPerLB))
+		newLBsNeeded = desiredTotalLBs - activeLBs
+
+		if newLBsNeeded > maxScaleStep {
+			newLBsNeeded = maxScaleStep
+		}
+
+		var wg sync.WaitGroup
+		for i := 0; i < newLBsNeeded; i++ {
+			newPort := c.lbPortCount.GetValue() + uint32(c.BASE_PORT_LBALANCER)
+			c.lbPortCount.IncValue()
+
+			wg.Add(1)
+			go func(port uint32) {
+				defer wg.Done()
+				lb, err := c.createNewLoadBalancer(fmt.Sprintf("%d", port))
+				if err != nil {
+					log["console"].Error("monitorSystemLoad - createNewLoadBalancer: %v", err)
+					return
+				}
+				lb.Base.NodeID = c.currentNodeID
+			}(newPort)
+		}
+		wg.Wait()
+
+		return true
+	}
+
+	return false
+}
+
+func (c *Controller) monitorServices() bool {
+	type typeStats struct {
+		active   int
+		currLoad uint32
+	}
+
+	// first gather data about services with specific type and thier load
+	snapshot := make(map[protocol.ServiceType]typeStats)
+	c.mu.RLock()
+	for sType, msGroup := range c.Microservices {
+		var stats typeStats
+		for _, ms := range msGroup {
+			if ms.Base.Status == protocol.Unhealthy {
+				continue
+			}
+			stats.active++
+			stats.currLoad += ms.Base.CurrentLoadCounter.GetValue()
+		}
+		snapshot[sType] = stats
+	}
+	c.mu.RUnlock()
+
+	anyNewValues := false
+
+	// apply corrections in system for every ms type
+	for sType, stats := range snapshot {
+		if stats.active == 0 {
+			continue
+		}
+
+		msSystemMaxLoad := stats.active * protocol.MAX_NODE_LOAD
+		currentState := float64(stats.currLoad) / float64(msSystemMaxLoad)
+		if currentState <= desiredState {
+			continue
+		}
+
+		anyNewValues = true
+		targetLoadPerMS := float64(protocol.MAX_NODE_LOAD) * desiredState
+		desiredTotalMSs := int(math.Ceil(float64(stats.currLoad) / targetLoadPerMS))
+		newMSsNeeded := desiredTotalMSs - stats.active
+
+		if newMSsNeeded > maxScaleStep {
+			newMSsNeeded = maxScaleStep
+		}
+
+		var wg sync.WaitGroup
+		for i := 0; i < newMSsNeeded; i++ {
+			wg.Add(1)
+			go func(serviceType protocol.ServiceType) {
+				defer wg.Done()
+				if _, _, err := c.createNewService(serviceType); err != nil {
+					log["console"].Error("monitorServices - createNewService: %v", err)
+				}
+			}(sType)
+		}
+		wg.Wait()
+	}
+
+	return anyNewValues
+}
+
+func (c *Controller) monitorSystemLoad() {
+	err := c.coldStart()
+	if err != nil {
+		log["console"].Error("Cold start error: %v", err)
+		return
+	}
+
+	// start of monitoring process
+	hbTimer, err := strconv.ParseUint(c.HEARTBEAT_TIMER, 10, 64)
+	if err != nil {
+		log["console"].Error("monitorSystemLoad - ParseUint: %v", err)
+		return
+	}
+
+	// sleep value until next heartbeat + small delay for new values to be set
+	interval := (time.Duration(hbTimer)*1000 + 100) * time.Millisecond
+
+	for {
+		// order matters, first check lbs then potentialy adding more check services, to properlly add new services to new lbs
+		newLbs := c.monitorLBs()
+		newMSs := c.monitorServices()
+
+		//	check if anything changed, then update api
+		if newLbs || newMSs {
+			if err := c.syncWithAPI(); err != nil {
+				log["console"].Error("Unable to synchronize wiht api: %v", err)
+			}
+		}
+
+		time.Sleep(interval)
+	}
 }
 
 func (c *Controller) HandShake(conn *protocol.Connection) {
@@ -814,8 +963,6 @@ func (c *Controller) GetNextNodeID() uint32 {
 	return c.NextID.GetValue()
 }
 
-// createNewAgent spawns an agent process, assigns host:port, and registers it.
-// Agent binary must accept --host and --port flags (e.g. ./agent --host localhost --port 10001).
 func (c *Controller) createNewAgent(port string, nodeID string) (*protocol.AgentInfo, error) {
 	id := fmt.Sprintf("%d", c.GetNextNodeID())
 	defer atomic.AddUint32(&c.CURR_MS_PORT, 10000)
@@ -936,19 +1083,16 @@ func (c *Controller) KillAllAgents() {
 	c.agentsConn = make(map[string]*protocol.Connection)
 }
 
-func (c *Controller) updateAgentHeartbeat(agentConnID string) {
+func (c *Controller) updateAgentHeartbeat(agent *protocol.AgentInfo) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if agent, ok := c.AgentInfo[agentConnID]; ok {
-		agent.Mu.Lock()
-		agent.Base.LastHeartbeat = time.Now()
-		agent.Base.MarkAsHealthy(false)
-		agent.Mu.Unlock()
-		log["console"].Debug("Agent %v heartbeat is %v", agent.Base.ID, agent.Base.LastHeartbeat)
 
-	} else {
-		log["console"].Error("Unknown agent in connection with id: %v", agentConnID)
-	}
+	agent.Mu.Lock()
+	agent.Base.LastHeartbeat = time.Now()
+	agent.Base.MarkAsHealthy(false)
+	agent.Mu.Unlock()
+	log["console"].Debug("Agent %v heartbeat is %v", agent.Base.ID, agent.Base.LastHeartbeat)
+
 }
 
 func (c *Controller) restartAgent(agent *protocol.AgentInfo) {
@@ -1006,6 +1150,32 @@ newAgent:
 	log["console"].Debug("Succesfully restarted agent %v", agent.Base.ID)
 }
 
+func (c *Controller) updateServices(connID string, msg protocol.Message) {
+	//log["console"].Debug("Updating services from msg: %v", msg)
+
+	msMap, err := json.FromJSON[map[protocol.ServiceType]map[string]*protocol.MsInfo](msg.Content)
+	if err != nil {
+		log["console"].Error("Unable to parse msInfo from msg content: %v", err)
+		return
+	}
+
+	for sType, mapByID := range msMap {
+		agent := c.AgentInfo[connID]
+		msList, exists := agent.Microservices[sType]
+		if !exists {
+			//i think this case shoudl never accure
+			log["console"].Warning("Technicly unreachable - found unknown service type sent by agent, in controllers agent service list, with ID: %v", agent.Base.ID)
+			continue
+		}
+
+		for i, ms := range msList {
+			if updated, ok := mapByID[ms.Base.ID]; ok {
+				msList[i].Copy(updated)
+			}
+		}
+	}
+}
+
 // ################################# AGENT FUNCTIONS ###################################
 
 // ################################ LOAD BALANCER FUNCTIONS ###################################
@@ -1061,12 +1231,12 @@ func (c *Controller) connectToLB(lb *protocol.LBalancerInfo) error {
 	}
 
 	conn.Mu.Lock()
+	lb.Base.NodeID = c.currentNodeID
+	lb.Base.LastHeartbeat = time.Now()
+
 	c.lbConn[lb.Base.ID] = conn
 	c.LbInfo[conn.ID] = lb
 	conn.Mu.Unlock()
-
-	//c.Register(conn, protocol.ConnLB, lb.Base.ID)
-	lb.Base.LastHeartbeat = time.Now()
 
 	go conn.ReceiveLoop(c)
 	go c.watchHealth(conn.ID)
@@ -1103,13 +1273,14 @@ func (c *Controller) KillAllLoadBalancers() {
 }
 
 func (c *Controller) updateLBHeartbeat(lb *protocol.LBalancerInfo) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
 	lb.Mu.Lock()
 	lb.Base.LastHeartbeat = time.Now()
 	lb.Base.MarkAsHealthy(false)
 	lb.Mu.Unlock()
 	log["console"].Debug("LoadBalancer %v heartbeat is %v", lb.Base.ID, lb.Base.LastHeartbeat)
-
 }
 
 func (c *Controller) restartLb(lb *protocol.LBalancerInfo) {
@@ -1198,41 +1369,41 @@ func (c *Controller) createNewService(serviceType protocol.ServiceType) (*protoc
 		log["console"].Debug("Message node is present. agent size: %v,  lb size: %v", len(c.AgentInfo), len(c.LbInfo))
 	}
 
-	// TODO: choose agent by load (least busy, etc.)
-	/*
-	*TODO: if agent/lb is found unhealthy retry 1/2 times then return error
-	*(maybe use goto to start of method or handle it call higher)
-	 */
 	c.mu.RLock()
 	if hasAgent {
 		for _, a := range c.AgentInfo {
 			if a.Base.Status == protocol.Healthy {
 				agent = a
 				break
-			} else {
-				return nil, nil, logger.StrToError(log, "Found matching agent but is Unhealthy")
 			}
 		}
 	}
+	c.mu.RUnlock()
 
 	if hasLB {
+		c.mu.RLock()
 		for _, l := range c.LbInfo {
 			if l.Base.Status == protocol.Healthy {
-				lb = l
-				break
+				//also check amount of services lb is connected to
+				if lb == nil || len(lb.Microservices[serviceType]) > len(l.Microservices[serviceType]) {
+					lb = l
+				}
+				//break
 			} else {
 				log["console"].Info("Found matching lb but isn't Healthy ID: %v", l.Base.ID)
 			}
 		}
+		c.mu.RUnlock()
 
 		if lb == nil {
 			log["console"].Info("No healthy lb found, creating new one")
 			lb, err = c.createNewLoadBalancer(fmt.Sprintf("%d", c.BASE_PORT_LBALANCER+uint16(c.lbPortCount.GetValue())))
 			c.lbPortCount.IncValue()
-			lb.Base.NodeID = c.currentNodeID
+			if err != nil {
+				return nil, nil, logger.StrToError(log, "Create new lb in create new service: %v", err)
+			}
 		}
 	}
-	c.mu.RUnlock()
 
 	if agent == nil || lb == nil {
 		return nil, nil, logger.StrToError(log, "one of nodes unavailable, one of them is nil: (agent: %v, lb: %v)\n", agent, lb)
@@ -1260,7 +1431,7 @@ func (c *Controller) createNewService(serviceType protocol.ServiceType) (*protoc
 	}
 
 	//update agent health based on successful response
-	c.updateAgentHeartbeat(agentConn.ID)
+	c.updateAgentHeartbeat(agent)
 
 	ms, err := json.FromJSON[*protocol.MsInfo](response.Content)
 	if err != nil {

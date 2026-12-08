@@ -265,7 +265,8 @@ func (api *APIGateway) syncLoadBalancers(msg protocol.Message) error {
 				lbConnID := lbConns[0].ID
 				existingLb := api.lbInfo[lbConnID]
 
-				//change fields
+				// change fields
+				// not possible to use (lb).Copy(src) because, counter shoudn't be updated
 				existingLb.Base.ID = lb.Base.ID
 				existingLb.Base.NodeID = lb.Base.NodeID
 				existingLb.Base.Host = lb.Base.Host
@@ -297,6 +298,7 @@ func (api *APIGateway) messageWorker(conn *protocol.Connection) {
 	for msgEx := range api.requestChannelMap[lb.Base.ID] {
 		// conn.Mu.Lock()
 		// defer conn.Mu.Unlock()
+
 		_, ok := api.lbInfo[conn.ID]
 		if !ok {
 			log["console"].Debug("None existant connection conn =  - stopping messageWroker\n")
@@ -356,24 +358,12 @@ func (api *APIGateway) handleClient(cliConn *protocol.Connection) {
 			response: make(chan protocol.Message, 8),
 		}
 
-		// serviceTypeStr := cliRequest.Type
-		// v, err, _ := api.createGroup.Do(string(serviceTypeStr), func() (any, error) {
-		// 	lb := api.findLbForRequest(cliRequest)
-		// 	if lb == nil {
-		// 		return nil, fmt.Errorf("Unable to find loadbalancer for %v", serviceTypeStr)
-		// 	}
-
-		// 	return lb, nil
-		// })
-		// if err != nil {
-		// 	log["console"].Error("Find lb create group: %v", err)
-		// 	return
-		// }
-		// lb := v.(*protocol.LBalancerInfo)
 		lb := api.findLbForRequest(cliRequest)
 		if lb == nil {
 			return
 		}
+
+		lb.Base.CurrentLoadCounter.IncValue()
 
 		api.requestChannelMap[lb.Base.ID] <- reqPool
 
@@ -396,13 +386,12 @@ func (api *APIGateway) handleClient(cliConn *protocol.Connection) {
 				close(reqPool.response)
 			}
 		}
+		lb.Base.CurrentLoadCounter.DecValue()
 	}
 
 }
 
 func (api *APIGateway) findLbForRequest(request protocol.Message) *protocol.LBalancerInfo {
-	//TODO: later make better logic for choosing lb
-
 	log["console"].Debug("Request type str: %v", string(request.Type))
 	var lb *protocol.LBalancerInfo
 	for _, lbInf := range api.lbInfo {
@@ -417,6 +406,8 @@ func (api *APIGateway) findLbForRequest(request protocol.Message) *protocol.LBal
 
 	log["console"].Test("Found lb :%v", lb)
 
+	//TODO: change keyword create to update
+	//if lb wasnt found it means that api needs update
 	if lb == nil {
 		respChan, err := api.controllerConn.SendRequestChan(protocol.Message{
 			Type:    protocol.CREATE,
@@ -458,7 +449,7 @@ func (api *APIGateway) findLbForRequest(request protocol.Message) *protocol.LBal
 
 		log["console"].Debug("lb microservices: %v", lbUpdate.Microservices)
 
-		*lbfound = *lbUpdate
+		lbfound.Copy(lbUpdate)
 		lb = lbfound
 	}
 

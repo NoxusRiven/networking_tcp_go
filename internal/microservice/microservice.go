@@ -67,7 +67,7 @@ func (ms *Microservice) acceptConnections() {
 	for {
 		nc, err := ms.listener.Accept()
 		if err != nil {
-			log["console"].Error("accepting connection error %w", err)
+			log["console"].Error("accepting connection error %v", err)
 			return
 		}
 
@@ -122,7 +122,7 @@ func (ms *Microservice) Work(conn *protocol.Connection) {
 		if strings.ToLower(string(request.Type)) != String(ms.Service) {
 			errStr := fmt.Sprintf("Wrong request message %v", request.Type)
 
-			log["console"].Error(errStr)
+			log["console"].Error("%v", errStr)
 
 			response := protocol.Message{
 				ID:      request.ID,

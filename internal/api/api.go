@@ -16,6 +16,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 )
 
 var log = logger.NewLoggers(
@@ -55,6 +57,8 @@ type APIGateway struct {
 	requestChannelMap map[string]chan *MessageExchange
 
 	mu sync.Mutex
+	// not used yet but reminder
+	createGroup singleflight.Group
 
 	privKey *rsa.PrivateKey
 }
@@ -344,6 +348,7 @@ func (api *APIGateway) syncLoadBalancers(msg protocol.Message) error {
 				existingLb := api.lbInfo[lbConnID]
 
 				//change fields
+				// not possible to use (lb).Copy(src) because, counter shoudn't be updated
 				existingLb.Base.ID = lb.Base.ID
 				existingLb.Base.NodeID = lb.Base.NodeID
 				existingLb.Base.Host = lb.Base.Host
@@ -522,6 +527,8 @@ func (api *APIGateway) handleClient(cliConn *protocol.Connection) {
 			return
 		}
 
+		lb.Base.CurrentLoadCounter.IncValue()
+
 		api.requestChannelMap[lb.Base.ID] <- reqPool
 
 		var responseCli protocol.Message
@@ -530,6 +537,10 @@ func (api *APIGateway) handleClient(cliConn *protocol.Connection) {
 
 			//log["console"].Debug("trying to send response to client %v", response)
 			encDataBytes, err := crypto.EncryptAES(response.Content, cliAes)
+			if err != nil {
+				log["console"].Error("Error encrypting response: %v", err)
+				return
+			}
 
 			encData := base64.StdEncoding.EncodeToString(encDataBytes)
 
@@ -551,14 +562,13 @@ func (api *APIGateway) handleClient(cliConn *protocol.Connection) {
 				close(reqPool.response)
 			}
 		}
+		lb.Base.CurrentLoadCounter.DecValue()
 
 	}
 
 }
 
 func (api *APIGateway) findLbForRequest(request protocol.Message) *protocol.LBalancerInfo {
-	//TODO: later make better logic for choosing lb
-
 	log["console"].Debug("Request type str: %v", string(request.Type))
 	var lb *protocol.LBalancerInfo
 	for _, lbInf := range api.lbInfo {
@@ -593,7 +603,7 @@ func (api *APIGateway) findLbForRequest(request protocol.Message) *protocol.LBal
 
 		//api.update
 		if resp.Type != protocol.UPDATE {
-			log["console"].Error("Controller responded with type %d to  request for creating %v ms, response: %v", resp.Type, request.Content, resp)
+			log["console"].Error("Controller responded with type %v to  request for creating %v ms, response: %v", resp.Type, request.Content, resp)
 			return nil
 		}
 
@@ -614,7 +624,7 @@ func (api *APIGateway) findLbForRequest(request protocol.Message) *protocol.LBal
 
 		log["console"].Debug("lb microservices: %v", lbUpdate.Microservices)
 
-		*lbfound = *lbUpdate
+		lbfound.Copy(lbUpdate)
 		lb = lbfound
 	}
 
@@ -652,7 +662,7 @@ func (api *APIGateway) HandShake(conn *protocol.Connection) {
 		go api.messageWorker(conn)
 	case "CONTROLLER":
 		if resp.Code != protocol.SUCCESS {
-			log["console"].Error("Controller %s:%s responsed with ", resp)
+			log["console"].Error("Controller responsed with %v", resp)
 			return
 		}
 

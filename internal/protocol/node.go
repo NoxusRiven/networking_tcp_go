@@ -9,7 +9,7 @@ import (
 //! old interface
 
 const (
-	MAX_NODE_LOAD = 2
+	MAX_NODE_LOAD = 5
 )
 
 type NodeStatus int
@@ -55,6 +55,17 @@ func (n *NodeBase) MarkAsHealthy(busyOverride bool) {
 
 func (n *NodeBase) MarkAsUnhealthy() {
 	n.Status = Unhealthy
+}
+
+func (n *NodeBase) Copy(src *NodeBase) {
+	n.ID = src.ID
+	n.NodeID = src.NodeID
+	n.Host = src.Host
+	n.Port = src.Port
+	n.LastHeartbeat = src.LastHeartbeat
+	n.Status = src.Status
+
+	n.CurrentLoadCounter.UpdateValue(src.CurrentLoadCounter.GetValue())
 }
 
 //idea behind is that some nodes like CLI are pure nodes without Worker or Manager methods, and some only Work and doesnt Manage

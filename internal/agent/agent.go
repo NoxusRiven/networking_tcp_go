@@ -73,7 +73,7 @@ func (a *Agent) Start() {
 
 	nc, err := a.listener.Accept()
 	if err != nil {
-		log["console"].Debug("Accept error %w", err)
+		log["console"].Debug("Accept error %v", err)
 		return
 	}
 
@@ -133,6 +133,24 @@ func (a *Agent) SendHeartBeat(conn *protocol.Connection) {
 	for {
 		time.Sleep(time.Duration(a.heartBeatTimer) * time.Second)
 		msg.ID = crypto.GenerateID(crypto.MESSAGE_ID)
+
+		// Overhead for packing services in a way where controller has least amount of work to parse serivces to update
+		mapForController := make(map[protocol.ServiceType]map[string]*protocol.MsInfo)
+
+		for _, service := range a.msInfo {
+			if mapForController[service.Type] == nil {
+				mapForController[service.Type] = make(map[string]*protocol.MsInfo)
+			}
+			mapForController[service.Type][service.Base.ID] = service
+		}
+
+		msData, err := json.ToJSON(mapForController)
+		if err != nil {
+			log["console"].Error("Parsing microservice data to json: %v", err)
+			return
+		}
+		msg.Content = msData
+
 		if err := protocol.Send(conn.RW.Writer, msg); err != nil {
 			log["console"].Error("Error sending heartbeat: %v", err)
 		}
@@ -395,7 +413,7 @@ newMS:
 	err := cmd.Start()
 	if err != nil {
 		strErr = fmt.Sprintf("Error while starting ms process %v", err)
-		log["console"].Error(strErr)
+		log["console"].Error("%v", strErr)
 		return logger.StrToError(log, strErr)
 	}
 
@@ -407,7 +425,7 @@ newMS:
 	err = a.connectToMicroservice(ms)
 	if err != nil {
 		strErr = fmt.Sprintf("Connection to ms id-%v: %v", ms.Base.ID, err)
-		log["console"].Error(strErr)
+		log["console"].Error("%v", strErr)
 		return logger.StrToError(log, strErr)
 	}
 
@@ -458,7 +476,7 @@ func (a *Agent) AsyncEvent(request protocol.Message, conn *protocol.Connection) 
 	}
 
 	if err := protocol.Send(conn.RW.Writer, response); err != nil {
-		log["console"].Error("Error sending response: %w", err)
+		log["console"].Error("Error sending response: %v", err)
 		return
 	}
 }
