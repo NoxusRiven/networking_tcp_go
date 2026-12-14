@@ -5,13 +5,8 @@ import (
 	"time"
 )
 
-//TODO: lil rework should be done to this idea
-//! old interface
-
-const (
-	MAX_NODE_LOAD = 5
-)
-
+// TODO: lil rework should be done to this idea
+// ! old interface
 type NodeStatus int
 
 const (
@@ -43,8 +38,8 @@ type NodeBase struct {
 	CurrentLoadCounter utils.Counter
 }
 
-func (n *NodeBase) IsLoadStable() bool {
-	return n.CurrentLoadCounter.GetValue() < MAX_NODE_LOAD
+func (n *NodeBase) IsLoadStable(max_load uint32) bool {
+	return n.CurrentLoadCounter.GetValue() < max_load
 }
 
 func (n *NodeBase) MarkAsHealthy(busyOverride bool) {
@@ -57,7 +52,7 @@ func (n *NodeBase) MarkAsUnhealthy() {
 	n.Status = Unhealthy
 }
 
-func (n *NodeBase) Copy(src *NodeBase) {
+func (n *NodeBase) Copy(src *NodeBase, updateCounter bool) {
 	n.ID = src.ID
 	n.NodeID = src.NodeID
 	n.Host = src.Host
@@ -65,7 +60,9 @@ func (n *NodeBase) Copy(src *NodeBase) {
 	n.LastHeartbeat = src.LastHeartbeat
 	n.Status = src.Status
 
-	n.CurrentLoadCounter.UpdateValue(src.CurrentLoadCounter.GetValue())
+	if updateCounter {
+		n.CurrentLoadCounter.UpdateValue(src.CurrentLoadCounter.GetValue())
+	}
 }
 
 //idea behind is that some nodes like CLI are pure nodes without Worker or Manager methods, and some only Work and doesnt Manage

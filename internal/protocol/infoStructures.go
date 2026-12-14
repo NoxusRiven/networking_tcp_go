@@ -18,7 +18,9 @@ var AllServiceTypes = []ServiceType{
 }
 
 const (
-	MAX_LB_PER_MSG_NODE = MAX_NODE_LOAD
+	MAX_MS_LOAD    uint32 = 5
+	MAX_LB_LOAD    uint32 = MAX_MS_LOAD * 3
+	MAX_AGENT_LOAD uint32 = MAX_LB_LOAD * 2
 )
 
 type AgentInfo struct {
@@ -74,11 +76,11 @@ func (ms *MsInfo) Close() {
 
 // Copy funcs skipping mutexes
 
-func (ms *MsInfo) Copy(src *MsInfo) {
+func (ms *MsInfo) Copy(src *MsInfo, updateCounter bool) {
 	ms.Mu.Lock()
 	defer ms.Mu.Unlock()
 
-	ms.Base.Copy(&src.Base)
+	ms.Base.Copy(&src.Base, updateCounter)
 	ms.Type = src.Type
 	ms.PID = src.PID
 }
@@ -87,15 +89,16 @@ func (lb *AgentInfo) Copy(src *AgentInfo) {
 	lb.Mu.Lock()
 	defer lb.Mu.Unlock()
 
-	lb.Base.Copy(&src.Base)
+	// in agent it always is the case that counter should be updated
+	lb.Base.Copy(&src.Base, true)
 	lb.Microservices = src.Microservices
 	lb.MsCurrPort = src.MsCurrPort
 }
 
-func (lb *LBalancerInfo) Copy(src *LBalancerInfo) {
+func (lb *LBalancerInfo) Copy(src *LBalancerInfo, updateCounter bool) {
 	lb.Mu.Lock()
 	defer lb.Mu.Unlock()
 
-	lb.Base.Copy(&src.Base)
+	lb.Base.Copy(&src.Base, updateCounter)
 	lb.Microservices = src.Microservices
 }

@@ -40,3 +40,7 @@ For now host only will work for API and Controller. If config has to be present,
 
 Check example file "system.config.json.example".
 
+# Testing
+Performance testing was done with [ApacheJmeter](https://jmeter.apache.org/). Tests were done only using "Idle Service" to simulate trafic with different verations of number of Client connections and durations between first and last connection.
+This type of testing was done with "unsafe api" to skip key exchange just to make jmeter test simpler to implement
+

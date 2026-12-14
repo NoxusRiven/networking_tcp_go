@@ -9,7 +9,6 @@ import (
 	"networking/tcp/internal/protocol"
 	"networking/tcp/internal/utils"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,7 +32,7 @@ type LoadBalancer struct {
 
 	listener net.Listener
 
-	RWmu sync.RWMutex
+	mu sync.Mutex
 
 	currentLoad utils.Counter
 
@@ -61,7 +60,7 @@ func (lb *LoadBalancer) Start() {
 	for {
 		nc, err := lb.listener.Accept()
 		if err != nil {
-			log["console"].Error("Accept error: %w", err)
+			log["console"].Error("Accept error: %v", err)
 			continue
 		}
 
@@ -135,9 +134,6 @@ func (lb *LoadBalancer) registerConnection(nc net.Conn) (*protocol.Connection, b
 
 func (lb *LoadBalancer) handleRequest(request protocol.Message, conn *protocol.Connection) {
 
-	lb.currentLoad.IncValue()
-	defer lb.currentLoad.DecValue()
-
 	var response protocol.Message
 	var respChan <-chan protocol.Message = nil
 	var err error
@@ -151,13 +147,17 @@ func (lb *LoadBalancer) handleRequest(request protocol.Message, conn *protocol.C
 	case protocol.DOWNLOAD:
 		fallthrough
 	case protocol.UPLOAD:
+		lb.currentLoad.IncValue()
+		defer lb.currentLoad.DecValue()
+
 		//forward message to microservice
 		var msType protocol.ServiceType
 
 		msType = protocol.ServiceType(request.Type)
 
-		//take first ms with this type
+		lb.mu.Lock()
 		services := lb.msInfo[msType]
+		lb.mu.Unlock()
 
 		callControllerFunc := func(lb *LoadBalancer, request protocol.Message) protocol.Message {
 			msType = protocol.ServiceType(request.Type)
@@ -230,7 +230,7 @@ func (lb *LoadBalancer) handleRequest(request protocol.Message, conn *protocol.C
 
 		if len(services) < 1 {
 			msgStr := fmt.Sprintf("no services with type %s available", msType)
-			log["console"].Error(msgStr)
+			log["console"].Error("%v", msgStr)
 
 			resp := callControllerFunc(lb, request)
 			if resp.Code != protocol.SUCCESS {
@@ -241,9 +241,30 @@ func (lb *LoadBalancer) handleRequest(request protocol.Message, conn *protocol.C
 			services = lb.msInfo[msType]
 		}
 
-		ms := services[0]
+		var ms *protocol.MsInfo
+		for _, m := range services {
+			log["console"].Debug("Found service %v with Status:%v and Load:%v", m.Base.ID, m.Base.Status, m.Base.CurrentLoadCounter.GetValue())
+			if m.Base.Status == protocol.Healthy {
+				if ms == nil || ms.Base.CurrentLoadCounter.GetValue() > m.Base.CurrentLoadCounter.GetValue() {
+					ms = m
+					log["console"].Debug("Ms was set %v Status:%v Load:%v", ms.Base.ID, ms.Base.Status, ms.Base.CurrentLoadCounter.GetValue())
+				}
+			}
+		}
 
+		if ms == nil {
+			response = protocol.Message{
+				ID:      request.ID,
+				Type:    request.Type,
+				Code:    protocol.ERROR,
+				Content: "No ms found, ms is nil - handleRequest()",
+			}
+			break
+		}
+
+		lb.mu.Lock()
 		msConn := lb.msConn[ms.Base.ID]
+		lb.mu.Unlock()
 
 		if msConn == nil {
 			response = protocol.Message{
@@ -256,6 +277,9 @@ func (lb *LoadBalancer) handleRequest(request protocol.Message, conn *protocol.C
 		}
 
 		log["console"].Debug("Sending ms request: %v", request)
+		ms.Base.CurrentLoadCounter.IncValue()
+		defer ms.Base.CurrentLoadCounter.DecValue()
+
 		respChan, err = msConn.SendRequestChan(request)
 
 		//response, err = msConn.SendRequest(request)
@@ -278,12 +302,12 @@ func (lb *LoadBalancer) handleRequest(request protocol.Message, conn *protocol.C
 	if respChan == nil {
 		response.ID = request.ID
 
-		conn.RWmu.RLock()
+		lb.mu.Lock()
 		err := protocol.Send(conn.RW.Writer, response)
-		conn.RWmu.RUnlock()
+		lb.mu.Unlock()
 
 		if err != nil {
-			log["console"].Error("Error sending response: %w", err)
+			log["console"].Error("Error sending response: %v", err)
 			return
 		}
 
@@ -292,12 +316,12 @@ func (lb *LoadBalancer) handleRequest(request protocol.Message, conn *protocol.C
 		for response := range respChan {
 			response.ID = request.ID
 
-			conn.RWmu.RLock()
+			lb.mu.Lock()
 			err := protocol.Send(conn.RW.Writer, response)
-			conn.RWmu.RUnlock()
+			lb.mu.Unlock()
 
 			if err != nil {
-				log["console"].Error("Error sending response: %w", err)
+				log["console"].Error("Error sending response: %v", err)
 				return
 			}
 		}
@@ -315,7 +339,7 @@ func (lb *LoadBalancer) SendHeartBeat(conn *protocol.Connection) {
 		time.Sleep(time.Duration(lb.hearBeatTimer) * time.Second)
 
 		msg.ID = crypto.GenerateID(crypto.MESSAGE_ID)
-		msg.Content = strconv.FormatUint(uint64(lb.currentLoad.GetValue()), 10)
+		msg.Content = fmt.Sprintf("%d", lb.currentLoad.GetValue())
 
 		if err := protocol.Send(conn.RW.Writer, msg); err != nil {
 			log["console"].Error("Error sending heartbeat: %v", err)
@@ -463,7 +487,7 @@ func (lb *LoadBalancer) AsyncEvent(request protocol.Message, conn *protocol.Conn
 	//TODO: later extend this to parsing if update should add, delete or update ms data  (add - add, del - delete, nothing - just update) as a 6th part in msg
 	case protocol.UPDATE:
 		//update microservice data
-		ms, err := parseMsFromMessage(request)
+		msList, err := json.FromJSON[[]*protocol.MsInfo](request.Content)
 		if err != nil {
 			response = protocol.Message{
 				ID:      request.ID,
@@ -474,43 +498,42 @@ func (lb *LoadBalancer) AsyncEvent(request protocol.Message, conn *protocol.Conn
 			break
 		}
 
-		conn.RWmu.Lock()
-		_, ok := lb.msInfo[ms.Type]
-		conn.RWmu.Unlock()
+		for _, ms := range msList {
+			conn.RWmu.Lock()
+			_, ok := lb.msConn[ms.Base.ID]
+			conn.RWmu.Unlock()
 
-		if ms.Base.Status == protocol.Unhealthy {
-			strErr := "Found ms but has status UNHEALTHY"
-			log["console"].Error(strErr)
-			response = protocol.Message{
-				ID:      request.ID,
-				Type:    protocol.UPDATE,
-				Code:    protocol.ERROR,
-				Content: strErr,
-			}
-			break
-		}
+			if !ok && ms.Base.Status != protocol.Unhealthy {
 
-		if !ok {
-
-			err := lb.connectToMicroservice(ms)
-			if err != nil {
-				response = protocol.Message{
-					ID:      request.ID,
-					Type:    protocol.UPDATE,
-					Code:    protocol.ERROR,
-					Content: err.Error(),
+				err := lb.connectToMicroservice(ms)
+				if err != nil {
+					response = protocol.Message{
+						ID:      request.ID,
+						Type:    protocol.UPDATE,
+						Code:    protocol.ERROR,
+						Content: err.Error(),
+					}
+					break
 				}
-				break
+
+				log["console"].Debug("Successfully added ms to register %v:%v type:%v\n", ms.Base.Host, ms.Base.Port, ms.Type)
+			} else {
+				mses := lb.msInfo[ms.Type]
+				for _, found := range mses {
+					if found.Base.ID == ms.Base.ID {
+						found.Copy(ms, false)
+						log["console"].Debug("updated ms: %v", found)
+					}
+				}
 			}
 
-			log["console"].Debug("Successfully added ms to register %v:%v type:%v\n", ms.Base.Host, ms.Base.Port, ms.Type)
 		}
 
 		response = protocol.Message{ID: request.ID, Type: request.Type, Code: protocol.SUCCESS}
 
 	default:
 		strErr := "unknown async command: " + string(request.Type) + "\n"
-		log["console"].Error(strErr)
+		log["console"].Error("%v", strErr)
 		response = protocol.Message{
 			ID:      request.ID,
 			Type:    request.Type,
@@ -519,8 +542,11 @@ func (lb *LoadBalancer) AsyncEvent(request protocol.Message, conn *protocol.Conn
 		}
 	}
 
-	if err := protocol.Send(conn.RW.Writer, response); err != nil {
-		log["console"].Error("Error sending response: %w\n", err)
+	lb.mu.Lock()
+	err := protocol.Send(conn.RW.Writer, response)
+	lb.mu.Unlock()
+	if err != nil {
+		log["console"].Error("AsyncEvent() - Error sending response: %v\n", err)
 		return
 	}
 

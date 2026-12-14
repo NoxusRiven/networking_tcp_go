@@ -72,6 +72,10 @@ type Controller struct {
 	LbInfo map[string]*protocol.LBalancerInfo `json:"lbs"`
 	lbConn map[string]*protocol.Connection
 
+	//list of lbs that are in the middle of acquiring new service
+	//serviceType -> lbID -> counter: how many services of this type are currently created for this lb
+	pendingServices map[protocol.ServiceType]map[string]int
+
 	Microservices map[protocol.ServiceType][]*protocol.MsInfo `json:"services"`
 
 	//TODO: store list of available hosts
@@ -94,6 +98,8 @@ func NewController() *Controller {
 
 		LbInfo: make(map[string]*protocol.LBalancerInfo),
 		lbConn: make(map[string]*protocol.Connection),
+
+		pendingServices: make(map[protocol.ServiceType]map[string]int),
 
 		Microservices: make(map[protocol.ServiceType][]*protocol.MsInfo),
 	}
@@ -253,7 +259,7 @@ func (c *Controller) createNewMessageNode() (*protocol.AgentInfo, *protocol.LBal
 	return agent, lb, nil
 }
 
-func (c *Controller) updateAndHandleLoadCounter(lb *protocol.LBalancerInfo, loadCounter string) {
+func (c *Controller) updateAndHandleLBLoadCounter(lb *protocol.LBalancerInfo, loadCounter string) {
 	val, err := strconv.ParseUint(loadCounter, 10, 64)
 	if err != nil {
 		log["console"].Error("Unable to parse string to int %v", loadCounter)
@@ -264,7 +270,7 @@ func (c *Controller) updateAndHandleLoadCounter(lb *protocol.LBalancerInfo, load
 	log["console"].Debug("Current lb load: %v", lb.Base.CurrentLoadCounter.GetValue())
 
 	//check if lb load isnt to big and if it is already marked as busy before entering scole
-	if !lb.Base.IsLoadStable() {
+	if !lb.Base.IsLoadStable(protocol.MAX_LB_LOAD) {
 		if lb.Base.Status != protocol.Busy {
 			log["console"].Debug("Loadbalancer %v is overloaded, creating new one", lb.Base.ID)
 
@@ -275,7 +281,7 @@ func (c *Controller) updateAndHandleLoadCounter(lb *protocol.LBalancerInfo, load
 				return
 			}
 		}
-	} else if lb.Base.IsLoadStable() && lb.Base.Status != protocol.Healthy {
+	} else if lb.Base.IsLoadStable(protocol.MAX_LB_LOAD) && lb.Base.Status != protocol.Healthy {
 		//this is a copy of updating heartbeat but neccesery to make sure
 		lb.Base.MarkAsHealthy(true)
 
@@ -300,7 +306,7 @@ func (c *Controller) ReceiveHeartBeat(msg protocol.Message, conn *protocol.Conne
 		}
 	case "LOADBALANCER":
 		if lb, ok := c.LbInfo[conn.ID]; ok {
-			c.updateAndHandleLoadCounter(lb, msg.Content)
+			c.updateAndHandleLBLoadCounter(lb, msg.Content)
 
 			c.updateLBHeartbeat(lb)
 		} else {
@@ -371,9 +377,11 @@ func (c *Controller) AsyncEvent(msg protocol.Message, conn *protocol.Connection)
 		}
 	}
 
+	c.mu.Lock()
 	if err := protocol.Send(conn.RW.Writer, response); err != nil {
 		log["console"].Error("Send response in node async event: %v", err)
 	}
+	c.mu.Unlock()
 
 }
 
@@ -513,7 +521,7 @@ func (c *Controller) recoverConnections(conn *protocol.Connection) error {
 // TODO!: if cache file is getting corrupted try saving to tmp file then to cache file (keep both files)
 func (c *Controller) saveStateToFile() {
 	for {
-		time.Sleep(5 * time.Second)
+		time.Sleep(1 * time.Second)
 
 		saveFile := DEBUG_FILE
 		file, err := os.OpenFile(saveFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0664)
@@ -679,11 +687,11 @@ func (c *Controller) monitorLBs() bool {
 	}
 
 	// apply changes based on system overload
-	lbSystemMaxLoad := activeLBs * protocol.MAX_NODE_LOAD
+	lbSystemMaxLoad := activeLBs * int(protocol.MAX_LB_LOAD)
 	currentState := float64(lbSystemCurrLoad) / float64(lbSystemMaxLoad)
 	var newLBsNeeded int
 	if currentState > desiredState {
-		targetLoadPerLB := float64(protocol.MAX_NODE_LOAD) * desiredState
+		targetLoadPerLB := float64(protocol.MAX_LB_LOAD) * desiredState
 		desiredTotalLBs := int(math.Ceil(float64(lbSystemCurrLoad) / targetLoadPerLB))
 		newLBsNeeded = desiredTotalLBs - activeLBs
 
@@ -745,14 +753,14 @@ func (c *Controller) monitorServices() bool {
 			continue
 		}
 
-		msSystemMaxLoad := stats.active * protocol.MAX_NODE_LOAD
+		msSystemMaxLoad := stats.active * int(protocol.MAX_MS_LOAD)
 		currentState := float64(stats.currLoad) / float64(msSystemMaxLoad)
 		if currentState <= desiredState {
 			continue
 		}
 
 		anyNewValues = true
-		targetLoadPerMS := float64(protocol.MAX_NODE_LOAD) * desiredState
+		targetLoadPerMS := float64(protocol.MAX_MS_LOAD) * desiredState
 		desiredTotalMSs := int(math.Ceil(float64(stats.currLoad) / targetLoadPerMS))
 		newMSsNeeded := desiredTotalMSs - stats.active
 
@@ -898,14 +906,14 @@ send:
 func (c *Controller) syncWithAPI() error {
 	var lbs []*protocol.LBalancerInfo
 
-	log["console"].Test("Lbs in api sync %v", len(c.LbInfo))
+	log["console"].Debug("Lbs in api sync %v", len(c.LbInfo))
 	for _, lb := range c.LbInfo {
 		//if lb.Base.Status == protocol.Healthy {
 		lbs = append(lbs, lb)
 		//}
 	}
 
-	log["console"].Test("Lbs array api sync %v", len(lbs))
+	log["console"].Debug("Lbs array api sync %v", len(lbs))
 
 	newData, err := json.ToJSON(lbs)
 	if err != nil {
@@ -935,6 +943,8 @@ func (c *Controller) syncWithAPI() error {
 		return logger.StrToError(log, "Failed to establish api conn")
 	}
 
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	resp, err := c.apiConn.SendRequest(msg)
 	if err != nil {
 		return logger.StrToError(log, "Sync api send request: %v", err)
@@ -1170,9 +1180,39 @@ func (c *Controller) updateServices(connID string, msg protocol.Message) {
 
 		for i, ms := range msList {
 			if updated, ok := mapByID[ms.Base.ID]; ok {
-				msList[i].Copy(updated)
+				msList[i].Copy(updated, true)
 			}
 		}
+	}
+
+	updateMsg := protocol.Message{
+		ID:   crypto.GenerateID(crypto.MESSAGE_ID),
+		Type: protocol.UPDATE,
+	}
+
+	//inform loadbalancers about those changes
+	for _, lbConn := range c.lbConn {
+		lbServices := c.LbInfo[lbConn.ID].Microservices
+
+		var msList []*protocol.MsInfo
+		for _, services := range lbServices {
+			msList = append(msList, services...)
+		}
+
+		data, err := json.ToJSON(msList)
+		if err != nil {
+			log["console"].Error("ToJson updateService: %v", err)
+			continue
+		}
+		updateMsg.Content = data
+
+		resp, err := lbConn.SendRequest(updateMsg)
+		if !resp.IsCorrect(updateMsg.Type) {
+			log["console"].Error("Invalid response after lb update %v", resp)
+			continue
+		}
+
+		log["console"].Debug("Succesfull response after lb update %v", resp)
 	}
 }
 
@@ -1230,13 +1270,13 @@ func (c *Controller) connectToLB(lb *protocol.LBalancerInfo) error {
 		return logger.StrToError(log, "timeout connecting to loadbalancer: %v", err)
 	}
 
-	conn.Mu.Lock()
+	c.mu.Lock()
 	lb.Base.NodeID = c.currentNodeID
 	lb.Base.LastHeartbeat = time.Now()
 
 	c.lbConn[lb.Base.ID] = conn
 	c.LbInfo[conn.ID] = lb
-	conn.Mu.Unlock()
+	c.mu.Unlock()
 
 	go conn.ReceiveLoop(c)
 	go c.watchHealth(conn.ID)
@@ -1276,10 +1316,8 @@ func (c *Controller) updateLBHeartbeat(lb *protocol.LBalancerInfo) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	lb.Mu.Lock()
 	lb.Base.LastHeartbeat = time.Now()
 	lb.Base.MarkAsHealthy(false)
-	lb.Mu.Unlock()
 	log["console"].Debug("LoadBalancer %v heartbeat is %v", lb.Base.ID, lb.Base.LastHeartbeat)
 }
 
@@ -1380,28 +1418,67 @@ func (c *Controller) createNewService(serviceType protocol.ServiceType) (*protoc
 	}
 	c.mu.RUnlock()
 
+	createNewLb := false
+	isPending := false
+
+	//decrement pending services only for error returns
+	defer func() {
+		if isPending && lb != nil {
+
+			c.mu.Lock()
+			c.pendingServices[serviceType][lb.Base.ID]--
+			c.mu.Unlock()
+		}
+	}()
+
+	secureIncPending := func() {
+		if c.pendingServices[serviceType] == nil {
+			c.pendingServices[serviceType] = make(map[string]int)
+		}
+		c.pendingServices[serviceType][lb.Base.ID]++
+		isPending = true
+	}
+
 	if hasLB {
-		c.mu.RLock()
+		c.mu.Lock()
+		prevPending := 0
 		for _, l := range c.LbInfo {
 			if l.Base.Status == protocol.Healthy {
-				//also check amount of services lb is connected to
-				if lb == nil || len(lb.Microservices[serviceType]) > len(l.Microservices[serviceType]) {
-					lb = l
+				// check pending for current l
+				pendingServicesNum := 0
+				num, ok := c.pendingServices[serviceType][l.Base.ID]
+				if ok {
+					pendingServicesNum = num
 				}
-				//break
+				// also check amount of services lb is connected to + pending
+				if lb == nil || (len(lb.Microservices[serviceType])+prevPending) > (len(l.Microservices[serviceType])+pendingServicesNum) {
+					lb = l
+					prevPending = pendingServicesNum
+				}
 			} else {
 				log["console"].Info("Found matching lb but isn't Healthy ID: %v", l.Base.ID)
 			}
 		}
-		c.mu.RUnlock()
 
 		if lb == nil {
+			createNewLb = true
+		} else {
+			secureIncPending()
+		}
+		c.mu.Unlock()
+
+		if createNewLb {
 			log["console"].Info("No healthy lb found, creating new one")
 			lb, err = c.createNewLoadBalancer(fmt.Sprintf("%d", c.BASE_PORT_LBALANCER+uint16(c.lbPortCount.GetValue())))
 			c.lbPortCount.IncValue()
+
 			if err != nil {
 				return nil, nil, logger.StrToError(log, "Create new lb in create new service: %v", err)
 			}
+
+			c.mu.Lock()
+			secureIncPending()
+			c.mu.Unlock()
 		}
 	}
 
@@ -1435,23 +1512,31 @@ func (c *Controller) createNewService(serviceType protocol.ServiceType) (*protoc
 
 	ms, err := json.FromJSON[*protocol.MsInfo](response.Content)
 	if err != nil {
-		log["console"].Error("Parse ms from response %v", err)
+		return nil, nil, logger.StrToError(log, "Parse ms from response %v", err)
 	}
 
 	//update agents curr ms port
 	agent.MsCurrPort = ms.Base.Port
 
+	var serviceList []*protocol.MsInfo
+	serviceList = append(serviceList, ms)
+
+	data, err := json.ToJSON(serviceList)
+	if err != nil {
+		return nil, nil, fmt.Errorf("Unable to parse ms data while creating new service %v", err)
+	}
+
 	//inform load balancer about newly created service
 	request = protocol.Message{
 		Type:    protocol.UPDATE,
-		Content: string(ms.Base.ID + ";" + ms.Base.Host + ";" + ms.Base.Port + ";" + ms.Base.NodeID + ";" + string(ms.Type)),
+		Content: data,
 	}
 
 	response, err = lbConn.SendRequest(request)
 	if err != nil {
 		return nil, nil, logger.StrToError(log, "send ms info to lb: %v\n", err)
 	} else if response.Code != protocol.SUCCESS {
-		return nil, nil, logger.StrToError(log, "Bad code type %d, message: %s\n", response.Code, response.Content)
+		return nil, nil, logger.StrToError(log, "Bad code type %v, message: %v\n", response.Code, response.Content)
 	}
 
 	//same as with agent
@@ -1464,6 +1549,11 @@ func (c *Controller) createNewService(serviceType protocol.ServiceType) (*protoc
 	c.Microservices[serviceType] = append(c.Microservices[serviceType], ms)
 	c.LbInfo[lbConn.ID].Microservices[serviceType] = append(c.LbInfo[lbConn.ID].Microservices[serviceType], ms)
 	c.AgentInfo[agentConn.ID].Microservices[ms.Type] = append(agent.Microservices[ms.Type], ms)
+	// decrement pending
+	if isPending {
+		c.pendingServices[serviceType][lb.Base.ID]--
+		isPending = false // turn off defer to not decrement twice
+	}
 	c.mu.Unlock()
 
 	return ms, lb, nil

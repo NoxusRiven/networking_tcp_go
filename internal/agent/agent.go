@@ -38,7 +38,7 @@ type Agent struct {
 
 	listener net.Listener
 
-	RWmu sync.RWMutex
+	mu sync.Mutex
 
 	//adding to base port number for ms
 	nextPortCount uint16
@@ -151,9 +151,11 @@ func (a *Agent) SendHeartBeat(conn *protocol.Connection) {
 		}
 		msg.Content = msData
 
+		a.mu.Lock()
 		if err := protocol.Send(conn.RW.Writer, msg); err != nil {
 			log["console"].Error("Error sending heartbeat: %v", err)
 		}
+		a.mu.Unlock()
 	}
 }
 
@@ -241,13 +243,13 @@ func (a *Agent) connectToMicroservice(ms *protocol.MsInfo) error {
 		return logger.StrToError(log, "Error when recived response to handshake hello: %v", resp)
 	}
 
-	msConn.Mu.Lock()
+	a.mu.Lock()
 
 	ms.Base.LastHeartbeat = time.Now()
 	a.msConn[ms.Base.ID] = msConn
 	a.msInfo[msConn.ID] = ms
 
-	msConn.Mu.Unlock()
+	a.mu.Unlock()
 
 	log["console"].Debug("Successfully connected to ms: %v", ms)
 
@@ -256,9 +258,9 @@ func (a *Agent) connectToMicroservice(ms *protocol.MsInfo) error {
 
 func (a *Agent) handleCreate(request protocol.Message) protocol.Message {
 	serviceType := request.Content // e.g. "PING" — controller sends type in Content
-	a.RWmu.Lock()
+	a.mu.Lock()
 	port := a.GetNextPort()
-	a.RWmu.Unlock()
+	a.mu.Unlock()
 
 	ms, err := a.createMicroservice("localhost", port, serviceType)
 	if err != nil {
@@ -432,28 +434,43 @@ newMS:
 	return nil
 }
 
+func (a *Agent) updateAndHandleMSLoadCounter(ms *protocol.MsInfo, msgContent string) {
+	val, err := strconv.ParseUint(msgContent, 10, 64)
+	if err != nil {
+		log["console"].Error("Unable to parse string to int %v", msgContent)
+		return
+	}
+
+	ms.Base.CurrentLoadCounter.UpdateValue(uint32(val))
+	log["console"].Debug("Current ms load: %v", ms.Base.CurrentLoadCounter.GetValue())
+
+	if !ms.Base.IsLoadStable(protocol.MAX_MS_LOAD) {
+		ms.Base.Status = protocol.Busy
+	} else if ms.Base.IsLoadStable(protocol.MAX_MS_LOAD) && ms.Base.Status != protocol.Healthy {
+		ms.Base.MarkAsHealthy(true)
+	}
+}
+
+func (a *Agent) updateMsHeartbeat(ms *protocol.MsInfo) {
+	ms.Mu.Lock()
+	defer ms.Mu.Unlock()
+
+	ms.Base.LastHeartbeat = time.Now()
+	ms.Base.MarkAsHealthy(false)
+	log["console"].Debug("Microservice %v heartbeat is %v", ms.Base.ID, ms.Base.LastHeartbeat)
+}
+
 // ################################# NODE METHODS #################################
 func (a *Agent) HandShake(conn *protocol.Connection) {
 
 }
 
 func (a *Agent) ReceiveHeartBeat(msg protocol.Message, conn *protocol.Connection) {
-	a.RWmu.Lock()
-	defer a.RWmu.Unlock()
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if ms, ok := a.msInfo[conn.ID]; ok {
-		val, err := strconv.ParseUint(msg.Content, 10, 64)
-		if err != nil {
-			log["console"].Error("Unable to parse string to int %v", msg.Content)
-		}
-		ms.Mu.Lock()
-		ms.Base.CurrentLoadCounter.UpdateValue(uint32(val))
-		log["console"].Debug("Current ms load: %v", ms.Base.CurrentLoadCounter.GetValue())
-
-		ms.Base.LastHeartbeat = time.Now()
-		ms.Base.Status = protocol.Healthy
-		ms.Mu.Unlock()
-		log["console"].Debug("Microservice %v heartbeat is %v", ms.Base.ID, ms.Base.LastHeartbeat)
-
+		a.updateAndHandleMSLoadCounter(ms, msg.Content)
+		a.updateMsHeartbeat(ms)
 	} else {
 		log["console"].Error("Unknown microservice in connection with id: %v", conn.ID)
 	}
@@ -475,10 +492,12 @@ func (a *Agent) AsyncEvent(request protocol.Message, conn *protocol.Connection) 
 		}
 	}
 
+	a.mu.Lock()
 	if err := protocol.Send(conn.RW.Writer, response); err != nil {
-		log["console"].Error("Error sending response: %v", err)
+		log["console"].Error("Async Event - Error sending response: %v", err)
 		return
 	}
+	a.mu.Unlock()
 }
 
 func (a *Agent) String() string {
