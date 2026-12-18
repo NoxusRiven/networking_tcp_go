@@ -60,6 +60,11 @@ type APIGateway struct {
 
 	controllerConn *protocol.Connection
 
+	CurrentClientLoad map[protocol.ServiceType]uint32 `json:"clientLoad"`
+
+	//to resolve conflicts when clients are pending for new lbs
+	LbReserved map[string]uint32 `json:"reservedLbs"`
+
 	// type - list of loadbalancers
 	LbInfo map[string]*protocol.LBalancerInfo `json:"lbs"`
 	// lb id - connection num of connections to lb (for performance reasons)
@@ -67,7 +72,8 @@ type APIGateway struct {
 
 	requestChannelMap map[string]chan *MessageExchange
 
-	mu          sync.Mutex
+	mu sync.RWMutex
+	// not used yet but reminder
 	createGroup singleflight.Group
 
 	privKey *rsa.PrivateKey
@@ -86,19 +92,21 @@ func NewAPIGateway(port string) (*APIGateway, error) {
 	log["console"].Info("API Gateway listining on [::]: %v", port)
 
 	return &APIGateway{
-		listener: ln,
-		LbInfo:   make(map[string]*protocol.LBalancerInfo),
-		lbConn:   make(map[string][]*protocol.Connection),
+		listener:          ln,
+		LbInfo:            make(map[string]*protocol.LBalancerInfo),
+		lbConn:            make(map[string][]*protocol.Connection),
+		LbReserved:        make(map[string]uint32),
+		CurrentClientLoad: make(map[protocol.ServiceType]uint32),
 	}, nil
 }
 
 func (api *APIGateway) Start(controllerAddr string) error {
 
+	go api.saveStateToFile()
+
 	api.controllerRequestChannel = make(chan *MessageExchange)
 
 	api.requestChannelMap = make(map[string]chan *MessageExchange)
-
-	go api.saveStateToFile()
 
 	log["console"].Debug("Trying to connect to controller %v", controllerAddr)
 	//for now force connection to controller (only endpoint to system), if later many controllers will be present connect to 'backup' one?
@@ -112,6 +120,8 @@ func (api *APIGateway) Start(controllerAddr string) error {
 	defer api.controllerConn.Close()
 
 	go api.controllerConn.ReceiveLoopChan(api)
+
+	go api.raportCurrentCliLoad()
 
 	err = api.RegisterToController(api.controllerConn)
 	if err != nil {
@@ -130,6 +140,54 @@ func (api *APIGateway) Start(controllerAddr string) error {
 
 		fmt.Println("New Client accepted")
 		go api.handleClient(cliConn)
+	}
+}
+
+func (api *APIGateway) raportCurrentCliLoad() {
+	sentZero := true
+
+	for {
+		time.Sleep(200 * time.Millisecond)
+
+		api.mu.RLock()
+		hasLoad := false
+		// typ wartości dopasuj do definicji api.CurrentClientLoad
+		snapshot := make(map[protocol.ServiceType]uint32, len(api.CurrentClientLoad))
+		for sType, count := range api.CurrentClientLoad {
+			snapshot[sType] = count
+			if count > 0 {
+				hasLoad = true
+			}
+		}
+		api.mu.RUnlock()
+
+		// Jeśli wszystko jest na 0 i już raz wysłaliśmy zera, nie spamuj
+		if !hasLoad && sentZero {
+			continue
+		}
+
+		data, err := json.ToJSON(snapshot)
+		if err != nil {
+			log["console"].Error("Unable to parse json - raportCurrentCliLoad(): %v", err)
+			continue
+		}
+
+		response, err := api.controllerConn.SendRequest(protocol.Message{
+			Type:    protocol.UPDATE,
+			Sender:  api.String(),
+			Content: data,
+		})
+		if err != nil {
+			log["console"].Error("SendRequest - raportCurrentCliLoad(): %v", err)
+			continue
+		}
+
+		if !response.IsCorrect(protocol.UPDATE) {
+			log["console"].Error("Incorrect request response - raportCurrentCliLoad(): %v", response)
+			continue
+		}
+
+		sentZero = !hasLoad
 	}
 }
 
@@ -185,16 +243,6 @@ func (api *APIGateway) RegisterToController(conn *protocol.Connection) error {
 	}
 
 	log["console"].Debug("Registered succesfully %v", respHello)
-
-	// respSync := <-respChan
-
-	// // first sync will happend after registration, every other will happen asynchronously
-	// err = api.syncLoadBalancers(respSync)
-	// if err != nil {
-	// 	return err
-	// }
-
-	// log["console"].Debug("Sync response from controller %v", respSync)
 
 	return nil
 }
@@ -308,7 +356,7 @@ func (api *APIGateway) syncLoadBalancers(msg protocol.Message) error {
 				lbConnID := lbConns[0].ID
 				existingLb := api.LbInfo[lbConnID]
 
-				// change fields
+				// change fields (using Copy method so counter isn't overwritten)
 				existingLb.Copy(lb, false)
 
 				skip[i] = true
@@ -329,10 +377,23 @@ func (api *APIGateway) syncLoadBalancers(msg protocol.Message) error {
 
 func (api *APIGateway) messageWorker(conn *protocol.Connection) {
 	api.mu.Lock()
-	lb := api.LbInfo[conn.ID]
+	lb, ok := api.LbInfo[conn.ID]
+
+	if !ok || lb == nil {
+		log["console"].Error("No lb found with connection ID: %v", conn.ID)
+		return
+	}
+
+	lbID := lb.Base.ID
+	msgExChan, ok := api.requestChannelMap[lbID]
 	api.mu.Unlock()
 
-	for msgEx := range api.requestChannelMap[lb.Base.ID] {
+	if !ok || msgExChan == nil {
+		log["console"].Error("No message exchange channel found with lb: %v", lb)
+		return
+	}
+
+	for msgEx := range msgExChan {
 
 		api.mu.Lock()
 		_, ok := api.LbInfo[conn.ID]
@@ -393,13 +454,23 @@ func (api *APIGateway) handleClient(cliConn *protocol.Connection) {
 			response: make(chan protocol.Message, 8),
 		}
 
-		lb := api.findLbForRequest(cliRequest)
+		serviceType := protocol.ServiceType(cliRequest.Type)
+
+		api.mu.Lock()
+		api.CurrentClientLoad[serviceType]++
+		api.mu.Unlock()
+
+		lb := api.findLbForRequest(serviceType)
 		if lb == nil {
 			return
 		}
 
 		lb.Base.CurrentLoadCounter.IncValue()
-		log["console"].Test("incremented lb { ID:%v, Load:%v }", lb.Base.ID, lb.Base.CurrentLoadCounter.GetValue())
+
+		//after incrementing load counter, reserved gets decremented
+		api.mu.Lock()
+		api.LbReserved[lb.Base.ID]--
+		api.mu.Unlock()
 
 		api.requestChannelMap[lb.Base.ID] <- reqPool
 
@@ -423,83 +494,76 @@ func (api *APIGateway) handleClient(cliConn *protocol.Connection) {
 			}
 		}
 		lb.Base.CurrentLoadCounter.DecValue()
+
+		api.mu.Lock()
+		api.CurrentClientLoad[serviceType]--
+		api.mu.Unlock()
 	}
 
 }
 
-func (api *APIGateway) findLbForRequest(request protocol.Message) *protocol.LBalancerInfo {
-	log["console"].Debug("Request type str: %v", string(request.Type))
+func (api *APIGateway) findLbForRequest(serviceType protocol.ServiceType) *protocol.LBalancerInfo {
 	var lb *protocol.LBalancerInfo
 	var prevServices []*protocol.MsInfo
 	var bestLoadPerService float32 = math.MaxFloat32
 
-	for _, lbInf := range api.LbInfo {
-		services, ok := lbInf.Microservices[protocol.ServiceType(request.Type)]
-		if !ok || len(services) == 0 || lbInf.Base.Status != protocol.Healthy {
+	timer := time.NewTimer(10 * time.Second)
+	for {
+
+		api.mu.Lock()
+		for _, lbInf := range api.LbInfo {
+			services, ok := lbInf.Microservices[serviceType]
+			if !ok || len(services) == 0 || lbInf.Base.Status != protocol.Healthy {
+				continue
+			}
+
+			currLoadPerService := float32(lbInf.Base.CurrentLoadCounter.GetValue()) / float32(len(services))
+
+			if lb == nil ||
+				currLoadPerService < bestLoadPerService ||
+				(currLoadPerService == bestLoadPerService && len(services) > len(prevServices)) {
+
+				lb = lbInf
+				prevServices = services
+				bestLoadPerService = currLoadPerService
+			}
+		}
+		api.mu.Unlock()
+
+		if lb == nil {
 			continue
 		}
 
-		currLoadPerService := float32(lbInf.Base.CurrentLoadCounter.GetValue()) / float32(len(services))
+		if lb.Base.IsLoadStable(protocol.MAX_LB_LOAD) {
+			api.mu.Lock()
+			reservedCount, isReserved := api.LbReserved[lb.Base.ID]
+			api.mu.Unlock()
 
-		if lb == nil ||
-			currLoadPerService < bestLoadPerService ||
-			(currLoadPerService == bestLoadPerService && len(services) > len(prevServices)) {
+			if isReserved && reservedCount >= protocol.MAX_LB_LOAD {
+				continue
+			}
 
-			lb = lbInf
-			prevServices = services
-			bestLoadPerService = currLoadPerService
+			api.mu.Lock()
+			//safe increment of new lb
+			api.LbReserved[lb.Base.ID]++
+			api.mu.Unlock()
+			break
 		}
+
+		//if load isnt stable wait for stable loadbalancer to arrive
+		select {
+		case <-timer.C:
+			log["console"].Error("Timeout: no healthy loadbalancer found")
+
+		case <-time.After(200 * time.Millisecond):
+			continue
+
+		}
+
+		break
 	}
 
 	log["console"].Debug("Found lb :%v", lb)
-
-	//TODO: change keyword create to update
-	//if lb wasnt found it means that api needs update
-	if lb == nil {
-		respChan, err := api.controllerConn.SendRequestChan(protocol.Message{
-			Type:    protocol.CREATE,
-			Content: string(request.Type),
-		})
-		resp := <-respChan
-
-		if resp.Content == "null" {
-			log["console"].Error("Empty lb list: %v", resp)
-		}
-
-		log["console"].Debug("Response from controller after asking to create new lb for request: %v", resp)
-
-		if err != nil {
-			log["console"].Error("Error while sending request to controller to create %v ms for request: %v", request.Content, err)
-			return nil
-		}
-
-		//api.update
-		if resp.Type != protocol.UPDATE {
-			log["console"].Error("Controller responded with type %v to  request for creating %v ms, response: %v", resp.Type, request.Content, resp)
-			return nil
-		}
-
-		lbUpdate, err := json.FromJSON[*protocol.LBalancerInfo](resp.Content)
-		if err != nil {
-			log["console"].Error("Unable to covert from json to lb: %v", err)
-			return nil
-		}
-
-		//if no lb conns are present connect to new found lb
-		if len(api.lbConn[lbUpdate.Base.ID]) == 0 || len(api.LbInfo) == 0 {
-			api.handleConnectionToLB(lbUpdate)
-		}
-
-		//TODO: change this to either get rid of many connections or do roundrobin between them
-		//get first connection to lb
-		lbconn := api.lbConn[lbUpdate.Base.ID][0]
-		lbfound := api.LbInfo[lbconn.ID]
-
-		log["console"].Debug("lb microservices: %v", lbUpdate.Microservices)
-
-		lbfound.Copy(lbUpdate, false)
-		lb = lbfound
-	}
 
 	return lb
 

@@ -1,13 +1,20 @@
-*.exe
-*.txt
-
+#conifg
 system.config.json
+
+#node states
 controller.cache.json
 state.json
+cmd/api/unsafe.state.json
+cmd/api/safe.state.json
 
-/bin/
+#binaries
+bin/
+*.exe
 
-/cmd/test/
+#test directory
+cmd/test/
 
-/cmd/api/*.pem
-/cmd/client/*.pem
+#keys
+cmd/api/*.pem
+cmd/client/*.pem
+

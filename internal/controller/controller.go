@@ -29,7 +29,7 @@ const (
 // Node Load Constanses
 const (
 	desiredState = 0.70
-	maxScaleStep = 3 // max nodes in one step
+	maxScaleStep = 8 // max nodes in one step
 )
 
 var log logger.Loggers = logger.NewLoggers(
@@ -78,6 +78,9 @@ type Controller struct {
 
 	Microservices map[protocol.ServiceType][]*protocol.MsInfo `json:"services"`
 
+	//mapping number of clients to specific service type
+	CurrentClientLoad map[protocol.ServiceType]uint32 `json:"clientLoad"`
+
 	//TODO: store list of available hosts
 
 	mu          sync.RWMutex
@@ -102,6 +105,8 @@ func NewController() *Controller {
 		pendingServices: make(map[protocol.ServiceType]map[string]int),
 
 		Microservices: make(map[protocol.ServiceType][]*protocol.MsInfo),
+
+		CurrentClientLoad: make(map[protocol.ServiceType]uint32),
 	}
 }
 
@@ -339,7 +344,7 @@ func (c *Controller) AsyncEvent(msg protocol.Message, conn *protocol.Connection)
 			Content: msJson,
 		}
 	case protocol.UPDATE:
-		node := msg.Content
+		node := msg.Sender
 
 		if node == "LOADBALANCER" {
 			lb := c.LbInfo[conn.ID]
@@ -363,6 +368,25 @@ func (c *Controller) AsyncEvent(msg protocol.Message, conn *protocol.Connection)
 				Type:    msg.Type,
 				Code:    protocol.SUCCESS,
 				Content: json,
+			}
+		} else if node == "API" {
+			//API is SENDING data TO controller (cli load)
+			cliLoad, err := json.FromJSON[map[protocol.ServiceType]uint32](msg.Content)
+			if err != nil {
+				response = protocol.Message{
+					ID:      msg.ID,
+					Type:    msg.Type,
+					Code:    protocol.ERROR,
+					Content: err.Error(),
+				}
+			}
+
+			c.CurrentClientLoad = cliLoad
+
+			response = protocol.Message{
+				ID:   msg.ID,
+				Type: msg.Type,
+				Code: protocol.SUCCESS,
 			}
 		}
 
@@ -668,23 +692,31 @@ func (c *Controller) coldStart() error {
 }
 
 func (c *Controller) monitorLBs() bool {
-	var lbSystemCurrLoad uint32
+	var lbSystemCurrLoad_LB uint32 = 0
 	activeLBs := 0
 
-	// gather information about lbs
+	var lbSystemCurrLoad_API float64 = 0
+
 	c.mu.RLock()
+	for _, load := range c.CurrentClientLoad {
+		lbSystemCurrLoad_API += float64(load)
+	}
+
+	// gather information about lbs
 	for _, lb := range c.LbInfo {
 		if lb.Base.Status == protocol.Unhealthy {
 			continue
 		}
 		activeLBs++
-		lbSystemCurrLoad += lb.Base.CurrentLoadCounter.GetValue()
+		lbSystemCurrLoad_LB += lb.Base.CurrentLoadCounter.GetValue()
 	}
 	c.mu.RUnlock()
 
 	if activeLBs == 0 {
 		return false
 	}
+
+	lbSystemCurrLoad := math.Max(float64(lbSystemCurrLoad_LB), lbSystemCurrLoad_API)
 
 	// apply changes based on system overload
 	lbSystemMaxLoad := activeLBs * int(protocol.MAX_LB_LOAD)
@@ -730,7 +762,7 @@ func (c *Controller) monitorServices() bool {
 	}
 
 	// first gather data about services with specific type and thier load
-	snapshot := make(map[protocol.ServiceType]typeStats)
+	snapshot_LB := make(map[protocol.ServiceType]typeStats)
 	c.mu.RLock()
 	for sType, msGroup := range c.Microservices {
 		var stats typeStats
@@ -741,27 +773,34 @@ func (c *Controller) monitorServices() bool {
 			stats.active++
 			stats.currLoad += ms.Base.CurrentLoadCounter.GetValue()
 		}
-		snapshot[sType] = stats
+		snapshot_LB[sType] = stats
 	}
 	c.mu.RUnlock()
 
 	anyNewValues := false
 
 	// apply corrections in system for every ms type
-	for sType, stats := range snapshot {
+	for sType, stats := range snapshot_LB {
 		if stats.active == 0 {
 			continue
 		}
 
 		msSystemMaxLoad := stats.active * int(protocol.MAX_MS_LOAD)
-		currentState := float64(stats.currLoad) / float64(msSystemMaxLoad)
+
+		currLoad_LB := float64(stats.currLoad)
+		c.mu.RLock()
+		currLoad_API := float64(c.CurrentClientLoad[sType])
+		c.mu.RUnlock()
+		currLoad := math.Max(currLoad_LB, currLoad_API)
+
+		currentState := currLoad / float64(msSystemMaxLoad)
 		if currentState <= desiredState {
 			continue
 		}
 
 		anyNewValues = true
 		targetLoadPerMS := float64(protocol.MAX_MS_LOAD) * desiredState
-		desiredTotalMSs := int(math.Ceil(float64(stats.currLoad) / targetLoadPerMS))
+		desiredTotalMSs := int(math.Ceil(currLoad / targetLoadPerMS))
 		newMSsNeeded := desiredTotalMSs - stats.active
 
 		if newMSsNeeded > maxScaleStep {
@@ -1191,7 +1230,12 @@ func (c *Controller) updateServices(connID string, msg protocol.Message) {
 	}
 
 	//inform loadbalancers about those changes
-	for _, lbConn := range c.lbConn {
+	for _, lb := range c.LbInfo {
+		if lb.Base.Status == protocol.Unhealthy {
+			continue
+		}
+
+		lbConn := c.lbConn[lb.Base.ID]
 		lbServices := c.LbInfo[lbConn.ID].Microservices
 
 		var msList []*protocol.MsInfo
@@ -1213,6 +1257,7 @@ func (c *Controller) updateServices(connID string, msg protocol.Message) {
 		}
 
 		log["console"].Debug("Succesfull response after lb update %v", resp)
+
 	}
 }
 
@@ -1443,7 +1488,7 @@ func (c *Controller) createNewService(serviceType protocol.ServiceType) (*protoc
 		c.mu.Lock()
 		prevPending := 0
 		for _, l := range c.LbInfo {
-			if l.Base.Status == protocol.Healthy {
+			if l.Base.Status != protocol.Unhealthy {
 				// check pending for current l
 				pendingServicesNum := 0
 				num, ok := c.pendingServices[serviceType][l.Base.ID]
@@ -1489,8 +1534,10 @@ func (c *Controller) createNewService(serviceType protocol.ServiceType) (*protoc
 	}
 
 	// mapping agent and lb info to agent conn
+	c.mu.RLock()
 	agentConn := c.agentsConn[agent.Base.ID]
 	lbConn := c.lbConn[lb.Base.ID]
+	c.mu.RUnlock()
 
 	if agentConn == nil || lbConn == nil {
 		return nil, nil, logger.StrToError(log, "One of nodes connection is nil (agent: %v, lb: %v)\n", agentConn, lbConn)

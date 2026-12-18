@@ -389,6 +389,7 @@ func (a *Agent) restartMs(ms *protocol.MsInfo) error {
 
 	strErr := ""
 	var prevConn *protocol.Connection
+	var ok bool
 	if ms.Process == nil {
 		goto newMS
 	}
@@ -398,9 +399,11 @@ func (a *Agent) restartMs(ms *protocol.MsInfo) error {
 		log["console"].Warning("killing microservice %v process: %v", ms.Base.ID, err)
 	}
 
-	prevConn = a.msConn[ms.Base.ID]
-	if err := prevConn.Nc.Close(); err != nil {
-		log["console"].Warning("close previous microservice connection: %v", err)
+	prevConn, ok = a.msConn[ms.Base.ID]
+	if ok {
+		if err := prevConn.Nc.Close(); err != nil {
+			log["console"].Warning("close previous microservice connection: %v", err)
+		}
 	}
 
 newMS:

@@ -18,6 +18,10 @@ const (
 	ConnLB
 )
 
+const (
+	TIMEOUT = 30
+)
+
 type Connection struct {
 	ID string
 
@@ -130,7 +134,7 @@ func (c *Connection) SendRequest(msg Message) (Message, error) {
 	select {
 	case resp := <-ch:
 		return resp, nil
-	case <-time.After(7 * time.Second):
+	case <-time.After(TIMEOUT * time.Second):
 		c.Mu.Lock()
 		delete(c.pending, msg.ID)
 		c.Mu.Unlock()
@@ -182,7 +186,10 @@ func (c *Connection) ReceiveLoopChan(node Node) {
 		}
 
 		fmt.Println("Received message:", msg, "by node:", node.String())
-		if ch, ok := c.pending[msg.ID]; ok {
+		c.Mu.Lock()
+		ch, ok := c.pending[msg.ID]
+		c.Mu.Unlock()
+		if ok {
 
 			ch <- msg
 			if !msg.IsStream {
@@ -210,7 +217,7 @@ func (c *Connection) SendAndHandle(msg Message, handler func(Message) error) err
 		return fmt.Errorf("[ERROR]: Problem accured when SendRequestChan returned channel: %v\n", err)
 	}
 
-	n := time.Duration(7 * time.Second)
+	n := time.Duration(TIMEOUT * time.Second)
 
 	for respChan != nil {
 		select {
@@ -240,7 +247,7 @@ func (c *Connection) tryToReconnect() bool {
 
 	addr := c.Nc.RemoteAddr().String()
 
-	conn, err := TryToConnect(addr, 7*time.Second)
+	conn, err := TryToConnect(addr, TIMEOUT*time.Second)
 	if err != nil {
 		fmt.Println(err)
 		return false
