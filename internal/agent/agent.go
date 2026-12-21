@@ -193,6 +193,7 @@ func (a *Agent) createMicroservice(host string, port string, ms_type string) (*p
 			Host:          host,
 			Port:          port,
 			LastHeartbeat: time.Now(),
+			Parent:        protocol.PARENT_MS,
 		},
 		PID:     cmd.Process.Pid,
 		Process: cmd.Process,
@@ -230,8 +231,6 @@ func (a *Agent) connectToMicroservice(ms *protocol.MsInfo) error {
 
 	go msConn.ReceiveLoop(a)
 
-	go a.watchMsHealth(ms)
-
 	resp, err := msConn.SendRequest(protocol.Message{
 		ID:      crypto.GenerateID(crypto.MESSAGE_ID),
 		Type:    protocol.HELLO,
@@ -244,12 +243,12 @@ func (a *Agent) connectToMicroservice(ms *protocol.MsInfo) error {
 	}
 
 	a.mu.Lock()
-
 	ms.Base.LastHeartbeat = time.Now()
 	a.msConn[ms.Base.ID] = msConn
 	a.msInfo[msConn.ID] = ms
-
 	a.mu.Unlock()
+
+	go a.watchMsHealth(ms)
 
 	log["console"].Debug("Successfully connected to ms: %v", ms)
 
@@ -367,17 +366,136 @@ func (a *Agent) handleRecover(request protocol.Message) protocol.Message {
 	}
 }
 
+func (a *Agent) handleKill(request protocol.Message) protocol.Message {
+
+	serviceID := request.Content
+
+	var foundMS *protocol.MsInfo
+	a.mu.Lock()
+	for _, ms := range a.msInfo {
+		if ms.Base.ID == serviceID {
+			foundMS = ms
+			break
+		}
+	}
+	if foundMS == nil {
+		a.mu.Unlock()
+		return protocol.Message{
+			ID:      request.ID,
+			Type:    request.Type,
+			Code:    protocol.ERROR,
+			Content: "service not found: " + serviceID,
+		}
+	}
+	msConn := a.msConn[foundMS.Base.ID]
+	a.mu.Unlock()
+
+	response, err := msConn.SendRequest(protocol.Message{
+		ID:   crypto.GenerateID(crypto.MESSAGE_ID),
+		Type: protocol.KILL,
+	})
+	if err != nil {
+		return protocol.Message{
+			ID:      request.ID,
+			Type:    request.Type,
+			Code:    protocol.ERROR,
+			Content: err.Error(),
+		}
+	} else if !response.IsCorrect(request.Type) {
+		return protocol.Message{
+			ID:      request.ID,
+			Type:    request.Type,
+			Code:    protocol.ERROR,
+			Content: fmt.Sprintf("Invalid service response %v - handleKill()", response),
+		}
+	}
+
+	var msCpy protocol.MsInfo
+	msCpy.Copy(foundMS, false)
+
+	a.mu.Lock()
+	delete(a.msInfo, msConn.ID)
+	delete(a.msConn, foundMS.Base.ID)
+	msConn.Close()
+
+	grouped := make(map[protocol.ServiceType][]*protocol.MsInfo)
+	for _, ms := range a.msInfo {
+		grouped[ms.Type] = append(grouped[ms.Type], ms)
+	}
+	a.mu.Unlock()
+
+	data, err := json.ToJSON(grouped)
+	if err != nil {
+		return protocol.Message{
+			ID:      request.ID,
+			Type:    request.Type,
+			Code:    protocol.ERROR,
+			Content: fmt.Sprintf("Unable to parse msInfoService - AsyncEvent() %v", err),
+		}
+	}
+
+	req := protocol.Message{
+		ID:      crypto.GenerateID(crypto.MESSAGE_ID),
+		Type:    protocol.UPDATE,
+		Sender:  a.String(),
+		Content: data,
+	}
+
+	resp, err := a.controllerConnection.SendRequest(req)
+	if err != nil {
+		return protocol.Message{
+			ID:      request.ID,
+			Type:    request.Type,
+			Code:    protocol.ERROR,
+			Content: fmt.Sprintf("Unable to receive message from controller - AsyncEvent() %v", err),
+		}
+	} else if !resp.IsCorrect(req.Type) {
+		return protocol.Message{
+			ID:      request.ID,
+			Type:    request.Type,
+			Code:    protocol.ERROR,
+			Content: fmt.Sprintf("Wrong response from controller - AsyncEvent() %v", resp),
+		}
+	}
+
+	log["console"].Info("Succesfully killed Microservice %v - %v:%v", msCpy.Base.ID, msCpy.Base.Host, msCpy.Base.Port)
+
+	return protocol.Message{
+		ID:      request.ID,
+		Type:    request.Type,
+		Code:    protocol.SUCCESS,
+		Sender:  a.String(),
+		Content: string(msCpy.Type),
+	}
+}
+
 func (a *Agent) watchMsHealth(ms *protocol.MsInfo) {
 	allowedDelay := 6 * time.Second
 
 	for {
+		a.mu.Lock()
+		if _, exists := a.msConn[ms.Base.ID]; !exists {
+			log["console"].Info("Stoped watch over %v - %v:%v", ms.Base.ID, ms.Base.Host, ms.Base.Port)
+			a.mu.Unlock()
+			return
+		}
+		a.mu.Unlock()
+
 		timestamp := ms.Base.LastHeartbeat
 		if time.Since(timestamp) > allowedDelay {
+			a.mu.Lock()
+			//Double check for safety
+			if _, exists := a.msConn[ms.Base.ID]; !exists {
+				log["console"].Info("Stoped watch over %v - %v:%v", ms.Base.ID, ms.Base.Host, ms.Base.Port)
+				a.mu.Unlock()
+				return
+			}
 			ms.Base.Status = protocol.Unhealthy
+			a.mu.Unlock()
+
 			log["console"].Debug("MS %v has status UNHEALTHY", ms.Base.ID)
 
 			go a.restartMs(ms)
-			//a.restartMs(ms)
 			return
 		}
 
@@ -407,10 +525,12 @@ func (a *Agent) restartMs(ms *protocol.MsInfo) error {
 	}
 
 newMS:
+	log["console"].Test("restart ms: %v", ms)
 	cmd := exec.Command(
 		platform.Executable("service"),
 		"--port", ms.Base.Port,
 		"--type", string(ms.Type),
+		"--heartbeat", fmt.Sprintf("%d", a.heartBeatTimer),
 	)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -447,8 +567,11 @@ func (a *Agent) updateAndHandleMSLoadCounter(ms *protocol.MsInfo, msgContent str
 	ms.Base.CurrentLoadCounter.UpdateValue(uint32(val))
 	log["console"].Debug("Current ms load: %v", ms.Base.CurrentLoadCounter.GetValue())
 
+	//? not sure if this will work correctly (90% should)
 	if !ms.Base.IsLoadStable(protocol.MAX_MS_LOAD) {
 		ms.Base.Status = protocol.Busy
+	} else if ms.Base.CurrentLoadCounter.GetValue() == 0 {
+		ms.Base.Status = protocol.Inactive
 	} else if ms.Base.IsLoadStable(protocol.MAX_MS_LOAD) && ms.Base.Status != protocol.Healthy {
 		ms.Base.MarkAsHealthy(true)
 	}
@@ -475,7 +598,7 @@ func (a *Agent) ReceiveHeartBeat(msg protocol.Message, conn *protocol.Connection
 		a.updateAndHandleMSLoadCounter(ms, msg.Content)
 		a.updateMsHeartbeat(ms)
 	} else {
-		log["console"].Error("Unknown microservice in connection with id: %v", conn.ID)
+		log["console"].Error("Unknown microservice in connection with id - ReceiveHeartBeat: %v", conn.ID)
 	}
 }
 
@@ -488,6 +611,8 @@ func (a *Agent) AsyncEvent(request protocol.Message, conn *protocol.Connection) 
 		response = a.handleCreate(request)
 	case protocol.RECOVER:
 		response = a.handleRecover(request)
+	case protocol.KILL:
+		response = a.handleKill(request)
 
 	default:
 		response = protocol.Message{

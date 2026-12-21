@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -29,7 +30,9 @@ type Microservice struct {
 	agentConn *protocol.Connection
 
 	listener net.Listener
-	Service  Service
+
+	Service Service
+	Type    string
 
 	currentLoad utils.Counter
 
@@ -57,8 +60,9 @@ func (ms *Microservice) Start(serviceType string) {
 		log["console"].Error("Unknow service %v\nMicroservice Service field has to be set in main", serviceType)
 		return
 	}
+	ms.Type = serviceType
 
-	log["console"].Info("service %s started on %s\n", serviceType, ms.listener.Addr())
+	log["console"].Info("service %s started on %s\n", ms.Type, ms.listener.Addr())
 
 	ms.acceptConnections()
 }
@@ -100,56 +104,39 @@ func (ms *Microservice) handleConnection(nc net.Conn) {
 		return
 	}
 
+	//!highly unsafe later change this to msg.Sender = ...
+	go conn.ReceiveLoop(ms)
 	if msg.Content == "AGENT" {
 		ms.agentConn = conn
 		go ms.SendHeartBeat(conn)
 	} else {
 		ms.LbConn = conn
-		go ms.Work(conn)
 	}
 }
 
-func (ms *Microservice) Work(conn *protocol.Connection) {
-	for {
-		request, err := protocol.Receive(ms.LbConn.RW.Reader)
-		if err != nil {
-			log["console"].Error("reading request error %v", err)
-			return
-		}
+func (ms *Microservice) work(request protocol.Message) error {
+	log["console"].Debug("Succesfully received message %v", request)
 
-		log["console"].Debug("Succesfully received message %v", request)
+	if strings.ToLower(string(request.Type)) != String(ms.Service) {
+		errStr := fmt.Sprintf("Wrong request message %v", request.Type)
 
-		if strings.ToLower(string(request.Type)) != String(ms.Service) {
-			errStr := fmt.Sprintf("Wrong request message %v", request.Type)
+		log["console"].Error("%v", errStr)
 
-			log["console"].Error("%v", errStr)
-
-			response := protocol.Message{
-				ID:      request.ID,
-				Type:    request.Type,
-				Code:    protocol.ERROR,
-				Content: errStr,
-			}
-
-			if err := protocol.Send(ms.LbConn.RW.Writer, response); err != nil {
-				log["console"].Error("Error while sending response: %v", err)
-			}
-
-		} else {
-			go func() {
-				ms.currentLoad.IncValue()
-				defer ms.currentLoad.DecValue()
-
-				ms.Service.HandleRequest(request)
-			}()
-		}
+		return fmt.Errorf("%v", errStr)
 	}
+
+	ms.currentLoad.IncValue()
+	defer ms.currentLoad.DecValue()
+
+	ms.Service.HandleRequest(request)
+
+	return nil
 }
 
 func (ms *Microservice) SendHeartBeat(conn *protocol.Connection) {
 	msg := protocol.Message{
-		Type: protocol.HEARTBEAT,
-		//Sender: "MICROSERVICE",
+		Type:   protocol.HEARTBEAT,
+		Sender: ms.String(),
 	}
 
 	for {
@@ -164,3 +151,74 @@ func (ms *Microservice) SendHeartBeat(conn *protocol.Connection) {
 		}
 	}
 }
+
+// ##################### NODE METHODS ###########################
+func (ms *Microservice) ReceiveHeartBeat(msg protocol.Message, conn *protocol.Connection) {
+
+}
+
+func (ms *Microservice) AsyncEvent(msg protocol.Message, conn *protocol.Connection) {
+	var response protocol.Message
+
+	switch msg.Type {
+	case protocol.KILL:
+		log["console"].Debug("Received kill from agent for %v", ms.Type)
+
+		correctType := strings.ToUpper(ms.Type)
+
+		//inform lb about exiting, don't care about response
+		if _, err := ms.LbConn.SendRequest(protocol.Message{
+			ID:      crypto.GenerateID(crypto.MESSAGE_ID),
+			Type:    protocol.KILL,
+			Sender:  ms.String(),
+			Content: correctType,
+		}); err != nil {
+			response = protocol.Message{
+				ID:     msg.ID,
+				Type:   msg.Type,
+				Code:   protocol.ERROR,
+				Sender: ms.String(),
+			}
+		}
+
+		//inform agent about exiting
+		_ = protocol.Send(ms.agentConn.RW.Writer, protocol.Message{
+			ID:     msg.ID,
+			Type:   msg.Type,
+			Code:   protocol.SUCCESS,
+			Sender: ms.String(),
+		})
+
+		log["console"].Info("Exitting...")
+
+		//small delay
+		time.Sleep(100 * time.Millisecond)
+		syscall.Exit(0)
+	default:
+		err := ms.work(msg)
+		if err != nil {
+			response = protocol.Message{
+				ID:     msg.ID,
+				Type:   msg.Type,
+				Code:   protocol.ERROR,
+				Sender: ms.String(),
+			}
+
+			if err := protocol.Send(conn.RW.Writer, response); err != nil {
+				log["console"].Error("Error accured when trying to send durring AsyncEvent: %v", err)
+				return
+			}
+		}
+	}
+
+}
+
+func (ms *Microservice) HandShake(conn *protocol.Connection) {
+
+}
+
+func (ms *Microservice) String() string {
+	return "MICROSERVICE"
+}
+
+// ##################### NODE METHODS ###########################

@@ -6,6 +6,7 @@ import (
 	"net"
 	"networking/tcp/internal/crypto"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -19,13 +20,13 @@ const (
 )
 
 const (
-	TIMEOUT = 30
+	CONN_TIMEOUT = 30
 )
 
 type Connection struct {
 	ID string
 
-	Reconnecting bool
+	Reconnecting atomic.Bool
 
 	Nc net.Conn
 	RW *bufio.ReadWriter
@@ -40,23 +41,28 @@ type Connection struct {
 
 // All connection should try to reconnect unless u have a reason/other handlers regarding this topic
 func NewConnection(nc net.Conn) *Connection {
-	return &Connection{
-		Reconnecting: true,
-		Nc:           nc,
-		pending:      make(map[string]chan Message),
+	conn := Connection{
+		Nc:      nc,
+		pending: make(map[string]chan Message),
 		RW: bufio.NewReadWriter(
 			bufio.NewReader(nc),
 			bufio.NewWriter(nc),
 		),
 	}
+
+	conn.Reconnecting.Store(true)
+
+	return &conn
 }
 
 func (c *Connection) Close() {
 	c.closeOnce.Do(func() {
+		c.Reconnecting.Store(false)
 		c.Nc.Close()
 	})
 }
 
+// this has to be set before sendRequest, always
 func (c *Connection) ReceiveLoop(node Node) {
 	for {
 		msg, err := Receive(c.RW.Reader)
@@ -106,6 +112,7 @@ func (c *Connection) ReceiveLoop(node Node) {
 	}
 }
 
+// To trigger AsyncEvent SendRequest variant has to be used
 func (c *Connection) SendRequest(msg Message) (Message, error) {
 	if msg.ID == "" {
 		msg.ID = crypto.GenerateID(4)
@@ -134,7 +141,7 @@ func (c *Connection) SendRequest(msg Message) (Message, error) {
 	select {
 	case resp := <-ch:
 		return resp, nil
-	case <-time.After(TIMEOUT * time.Second):
+	case <-time.After(CONN_TIMEOUT * time.Second):
 		c.Mu.Lock()
 		delete(c.pending, msg.ID)
 		c.Mu.Unlock()
@@ -217,7 +224,7 @@ func (c *Connection) SendAndHandle(msg Message, handler func(Message) error) err
 		return fmt.Errorf("[ERROR]: Problem accured when SendRequestChan returned channel: %v\n", err)
 	}
 
-	n := time.Duration(TIMEOUT * time.Second)
+	n := time.Duration(CONN_TIMEOUT * time.Second)
 
 	for respChan != nil {
 		select {
@@ -241,13 +248,13 @@ func (c *Connection) SendAndHandle(msg Message, handler func(Message) error) err
 
 func (c *Connection) tryToReconnect() bool {
 
-	if !c.Reconnecting {
+	if !c.Reconnecting.Load() {
 		return false
 	}
 
 	addr := c.Nc.RemoteAddr().String()
 
-	conn, err := TryToConnect(addr, TIMEOUT*time.Second)
+	conn, err := TryToConnect(addr, CONN_TIMEOUT*time.Second)
 	if err != nil {
 		fmt.Println(err)
 		return false

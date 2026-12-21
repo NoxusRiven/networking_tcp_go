@@ -28,7 +28,7 @@ const (
 
 	// system
 	CREATE  MessageType = "CREATE"
-	DESTROY MessageType = "DESTROY"
+	KILL    MessageType = "KILL"
 	RECOVER MessageType = "RECOVER"
 	//update can be used for many things based on context of node using it and content of message
 	UPDATE    MessageType = "UPDATE"

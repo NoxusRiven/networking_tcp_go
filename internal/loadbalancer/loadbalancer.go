@@ -9,6 +9,7 @@ import (
 	"networking/tcp/internal/protocol"
 	"networking/tcp/internal/utils"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -25,7 +26,9 @@ var log logger.Loggers = logger.NewLoggers(
 type LoadBalancer struct {
 	controllerConn *protocol.Connection
 
-	msInfo map[protocol.ServiceType][]*protocol.MsInfo
+	msInfoService map[protocol.ServiceType][]*protocol.MsInfo
+
+	msInfo map[string]*protocol.MsInfo
 	msConn map[string]*protocol.Connection
 
 	msReserved map[string]uint32
@@ -49,7 +52,8 @@ func NewLoadBalancer(listPort string, heartbeat uint8) (*LoadBalancer, error) {
 
 	return &LoadBalancer{
 		listener:      listen,
-		msInfo:        make(map[protocol.ServiceType][]*protocol.MsInfo),
+		msInfoService: make(map[protocol.ServiceType][]*protocol.MsInfo),
+		msInfo:        make(map[string]*protocol.MsInfo),
 		msConn:        make(map[string]*protocol.Connection),
 		msReserved:    make(map[string]uint32),
 		apiConn:       make(map[string]*protocol.Connection),
@@ -120,6 +124,7 @@ func (lb *LoadBalancer) registerConnection(nc net.Conn) (*protocol.Connection, b
 		isController = true
 	}
 
+	lb.mu.Lock()
 	if err := protocol.Send(conn.RW.Writer, protocol.Message{
 		ID:      request.ID,
 		Type:    request.Type,
@@ -129,6 +134,7 @@ func (lb *LoadBalancer) registerConnection(nc net.Conn) (*protocol.Connection, b
 		log["console"].Error("Send handshake: %v", err)
 		conn.Close()
 	}
+	lb.mu.Unlock()
 
 	log["console"].Debug("Succesfull handshake: %v", request)
 
@@ -148,10 +154,10 @@ func (lb *LoadBalancer) findService(msType protocol.ServiceType) *protocol.MsInf
 		var minEffective uint32
 
 		lb.mu.Lock()
-		services := lb.msInfo[msType]
+		services := lb.msInfoService[msType]
 
 		for _, m := range services {
-			if m.Base.Status != protocol.Healthy {
+			if !m.Base.IsHealthy() {
 				continue
 			}
 
@@ -183,7 +189,7 @@ func (lb *LoadBalancer) findService(msType protocol.ServiceType) *protocol.MsInf
 		case <-timeout.C:
 			lb.mu.Lock()
 			var details []string
-			for _, m := range lb.msInfo[msType] {
+			for _, m := range lb.msInfoService[msType] {
 				details = append(details, fmt.Sprintf(
 					"{id:%s port:%s status:%v load:%d reserved:%d stable:%v}",
 					m.Base.ID, m.Base.Port, m.Base.Status,
@@ -217,88 +223,6 @@ func (lb *LoadBalancer) handleRequest(request protocol.Message, conn *protocol.C
 
 		//forward message to microservice
 		msType := protocol.ServiceType(request.Type)
-
-		// callControllerFunc := func(lb *LoadBalancer, request protocol.Message) protocol.Message {
-		// 	msType = protocol.ServiceType(request.Type)
-
-		// 	req := protocol.Message{
-		// 		ID:      crypto.GenerateID(crypto.MESSAGE_ID),
-		// 		Type:    protocol.UPDATE,
-		// 		Content: lb.String(),
-		// 	}
-
-		// 	resp, err := lb.controllerConn.SendRequest(req)
-		// 	if err != nil || !resp.IsCorrect(req.Type) {
-		// 		return protocol.Message{
-		// 			ID:      request.ID,
-		// 			Type:    request.Type,
-		// 			Code:    protocol.ERROR,
-		// 			Content: err.Error(),
-		// 		}
-		// 	}
-
-		// 	msMap, err := json.FromJSON[map[protocol.ServiceType][]*protocol.MsInfo](resp.Content)
-		// 	if err != nil {
-		// 		return protocol.Message{
-		// 			ID:      request.ID,
-		// 			Type:    request.Type,
-		// 			Code:    protocol.ERROR,
-		// 			Content: err.Error(),
-		// 		}
-		// 	}
-
-		// 	existingByID := make(map[string]*protocol.MsInfo)
-		// 	for _, mses := range lb.msInfo {
-		// 		for _, ms := range mses {
-		// 			existingByID[ms.Base.ID] = ms
-		// 		}
-		// 	}
-
-		// 	var errList []string
-		// 	for _, mses := range msMap {
-		// 		for _, ms := range mses {
-		// 			if _, ok := existingByID[ms.Base.ID]; ok {
-		// 				continue
-		// 			}
-
-		// 			if err := lb.connectToMicroservice(ms); err != nil {
-		// 				errList = append(errList, fmt.Sprintf("Cant connect %v", ms))
-		// 			}
-
-		// 		}
-		// 	}
-
-		// 	if len(errList) > 0 {
-		// 		data, err := json.ToJSON(errList)
-		// 		if err != nil {
-		// 			data = err.Error()
-		// 		}
-
-		// 		return protocol.Message{
-		// 			ID:      request.ID,
-		// 			Type:    request.Type,
-		// 			Code:    protocol.ERROR,
-		// 			Content: data,
-		// 		}
-		// 	}
-
-		// 	return protocol.Message{
-		// 		Code: protocol.SUCCESS,
-		// 	}
-		// }
-
-		// if len(services) < 1 {
-		// 	msgStr := fmt.Sprintf("no services with type %s available", msType)
-		// 	log["console"].Error("%v", msgStr)
-
-		// 	resp := callControllerFunc(lb, request)
-		// 	if resp.Code != protocol.SUCCESS {
-		// 		break
-		// 	}
-
-		// 	//refresh lb data
-		// 	services = lb.msInfo[msType]
-		// }
 
 		ms := lb.findService(msType)
 
@@ -336,7 +260,6 @@ func (lb *LoadBalancer) handleRequest(request protocol.Message, conn *protocol.C
 
 		respChan, err = msConn.SendRequestChan(request)
 
-		//response, err = msConn.SendRequest(request)
 		if err != nil {
 			response = protocol.Message{
 				ID:      request.ID,
@@ -395,9 +318,11 @@ func (lb *LoadBalancer) SendHeartBeat(conn *protocol.Connection) {
 		msg.ID = crypto.GenerateID(crypto.MESSAGE_ID)
 		msg.Content = fmt.Sprintf("%d", lb.currentLoad.GetValue())
 
+		lb.mu.Lock()
 		if err := protocol.Send(conn.RW.Writer, msg); err != nil {
 			log["console"].Error("Error sending heartbeat: %v", err)
 		}
+		lb.mu.Unlock()
 	}
 }
 
@@ -425,6 +350,7 @@ func parseMsFromMessage(msg protocol.Message) (*protocol.MsInfo, error) {
 			Host:   dataSplit[1],
 			Port:   dataSplit[2],
 			NodeID: dataSplit[3],
+			Parent: protocol.PARENT_MS,
 		},
 		Type: protocol.ServiceType(dataSplit[4]),
 	}, nil
@@ -454,7 +380,8 @@ func (lb *LoadBalancer) connectToMicroservice(ms *protocol.MsInfo) error {
 	}
 
 	conn.Mu.Lock()
-	lb.msInfo[ms.Type] = append(lb.msInfo[ms.Type], ms)
+	lb.msInfoService[ms.Type] = append(lb.msInfoService[ms.Type], ms)
+	lb.msInfo[conn.ID] = ms
 	lb.msConn[ms.Base.ID] = conn
 	conn.Mu.Unlock()
 
@@ -552,6 +479,7 @@ func (lb *LoadBalancer) AsyncEvent(request protocol.Message, conn *protocol.Conn
 			break
 		}
 
+		//use ms info instead of msInfoService
 		var updateErr error
 		for _, ms := range msList {
 			lb.mu.Lock()
@@ -566,7 +494,7 @@ func (lb *LoadBalancer) AsyncEvent(request protocol.Message, conn *protocol.Conn
 				log["console"].Debug("Successfully added ms to register %v:%v type:%v", ms.Base.Host, ms.Base.Port, ms.Type)
 			} else {
 				lb.mu.Lock()
-				for _, found := range lb.msInfo[ms.Type] {
+				for _, found := range lb.msInfoService[ms.Type] {
 					if found.Base.ID == ms.Base.ID {
 						found.Copy(ms, false)
 						log["console"].Debug("updated ms: %v", found)
@@ -585,6 +513,69 @@ func (lb *LoadBalancer) AsyncEvent(request protocol.Message, conn *protocol.Conn
 			}
 		} else {
 			response = protocol.Message{ID: request.ID, Type: request.Type, Code: protocol.SUCCESS}
+		}
+	case protocol.KILL:
+		if request.Sender == "MICROSERVICE" {
+			lb.mu.Lock()
+
+			sType := protocol.ServiceType(request.Content)
+			ms := lb.msInfo[conn.ID]
+
+			log["console"].Test("service type: %v, content: %v", sType, request.Content)
+			log["console"].Test("msInfoService before delete: %v", lb.msInfoService[sType])
+			for i, m := range lb.msInfoService[sType] {
+				if ms.Base.ID == m.Base.ID {
+					lb.msInfoService[sType] = slices.Delete(lb.msInfoService[sType], i, i+1)
+					break
+				}
+			}
+			log["console"].Test("msInfoService after delete: %v", lb.msInfoService[sType])
+
+			msResp := protocol.Message{
+				ID:     request.ID,
+				Type:   request.Type,
+				Code:   protocol.SUCCESS,
+				Sender: lb.String(),
+			}
+
+			if err := protocol.Send(conn.RW.Writer, msResp); err != nil {
+				log["console"].Error("Error sending resp %v to ms: %v", msResp, err)
+				break
+			}
+
+			delete(lb.msInfo, conn.ID)
+			delete(lb.msConn, ms.Base.ID)
+			conn.Close()
+
+			log["console"].Info("Succsesfully removed %v", ms)
+
+			//send new map to controller
+			data, err := json.ToJSON(lb.msInfoService)
+			if err != nil {
+				lb.mu.Unlock()
+				log["console"].Error("Unable to parse msInfoService - AsyncEvent() %v", err)
+				return
+			}
+
+			req := protocol.Message{
+				ID:      crypto.GenerateID(crypto.MESSAGE_ID),
+				Type:    protocol.UPDATE,
+				Sender:  lb.String(),
+				Content: data,
+			}
+			lb.mu.Unlock()
+
+			resp, err := lb.controllerConn.SendRequest(req)
+			if err != nil {
+				log["console"].Error("Unable to receive message from controller - AsyncEvent() %v", err)
+				return
+			} else if !resp.IsCorrect(req.Type) {
+				log["console"].Error("Wrong response from controller - AsyncEvent() %v", resp)
+				return
+			}
+
+			//not sending response to dead service
+			return
 		}
 
 	default:

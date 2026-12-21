@@ -13,6 +13,7 @@ import (
 	"networking/tcp/internal/utils"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -345,14 +346,16 @@ func (c *Controller) AsyncEvent(msg protocol.Message, conn *protocol.Connection)
 		}
 	case protocol.UPDATE:
 		node := msg.Sender
+		log["console"].Test("%v calling to async event UPDATE", node)
 
 		if node == "LOADBALANCER" {
+			//this case is only to update deleted ms
 			lb := c.LbInfo[conn.ID]
-			msData := lb.Microservices
+			log["console"].Test("UPDATE LB conn.ID=%v lb.ID=%v raw=%s", conn.ID, lb.Base.ID, msg.Content)
 
-			json, err := json.ToJSON(msData)
+			newMsData, err := json.FromJSON[map[protocol.ServiceType][]*protocol.MsInfo](msg.Content)
 			if err != nil {
-				errStr := fmt.Sprintf("To Json: %s", err)
+				errStr := fmt.Sprintf("From Json: %s", err)
 				log["console"].Error("%v", errStr)
 				response = protocol.Message{
 					ID:      msg.ID,
@@ -363,11 +366,97 @@ func (c *Controller) AsyncEvent(msg protocol.Message, conn *protocol.Connection)
 				break
 			}
 
+			c.mu.Lock()
+			log["console"].Test("BEFORE lb.Microservices keys=%d", len(lb.Microservices))
+			for svcType, oldList := range lb.Microservices {
+				incomingList, exists := newMsData[svcType]
+				// 1. Cała kategoria zniknęła — usuwamy klucz z mapy
+				if !exists || len(incomingList) == 0 {
+					delete(lb.Microservices, svcType)
+					continue
+				}
+
+				// 2. Zbiór ID, które nadal istnieją w tej kategorii
+				keepIDs := make(map[string]struct{}, len(incomingList))
+				for _, ms := range incomingList {
+					keepIDs[ms.Base.ID] = struct{}{}
+				}
+
+				// 3. Filtrujemy istniejący slice — zachowujemy stare wskaźniki bez ich dotykania
+				filtered := oldList[:0]
+				for _, oldMs := range oldList {
+					if _, keep := keepIDs[oldMs.Base.ID]; keep {
+						filtered = append(filtered, oldMs)
+					}
+				}
+
+				if len(filtered) != 0 {
+					lb.Microservices[svcType] = filtered
+				} else {
+					delete(lb.Microservices, svcType)
+				}
+			}
+			log["console"].Test("AFTER lb.Microservices keys=%d", len(lb.Microservices))
+			c.mu.Unlock()
+
 			response = protocol.Message{
-				ID:      msg.ID,
-				Type:    msg.Type,
-				Code:    protocol.SUCCESS,
-				Content: json,
+				ID:   msg.ID,
+				Type: msg.Type,
+				Code: protocol.SUCCESS,
+			}
+
+		} else if node == "AGENT" {
+			//this case is only to update deleted ms
+			agent := c.AgentInfo[conn.ID]
+
+			newMsData, err := json.FromJSON[map[protocol.ServiceType][]*protocol.MsInfo](msg.Content)
+			if err != nil {
+				errStr := fmt.Sprintf("From Json: %s", err)
+				log["console"].Error("%v", errStr)
+				response = protocol.Message{
+					ID:      msg.ID,
+					Type:    msg.Type,
+					Code:    protocol.ERROR,
+					Content: errStr,
+				}
+				break
+			}
+
+			c.mu.Lock()
+			for svcType, oldList := range agent.Microservices {
+				incomingList, exists := newMsData[svcType]
+				// 1. Cała kategoria zniknęła — usuwamy klucz z mapy
+				if !exists || len(incomingList) == 0 {
+					delete(agent.Microservices, svcType)
+					continue
+				}
+
+				// 2. Zbiór ID, które nadal istnieją w tej kategorii
+				keepIDs := make(map[string]struct{}, len(incomingList))
+				for _, ms := range incomingList {
+					keepIDs[ms.Base.ID] = struct{}{}
+				}
+
+				// 3. Filtrujemy istniejący slice — zachowujemy stare wskaźniki bez ich dotykania
+				filtered := oldList[:0]
+				for _, oldMs := range oldList {
+					if _, keep := keepIDs[oldMs.Base.ID]; keep {
+						filtered = append(filtered, oldMs)
+					}
+				}
+
+				if len(filtered) != 0 {
+					agent.Microservices[svcType] = filtered
+				} else {
+					delete(agent.Microservices, svcType)
+				}
+			}
+			c.mu.Unlock()
+
+			response = protocol.Message{
+				ID:   msg.ID,
+				Type: msg.Type,
+				Code: protocol.SUCCESS,
 			}
 		} else if node == "API" {
 			//API is SENDING data TO controller (cli load)
@@ -823,6 +912,85 @@ func (c *Controller) monitorServices() bool {
 	return anyNewValues
 }
 
+func (c *Controller) noLoadCountdownService(ms *protocol.MsInfo) {
+	duration := protocol.NODE_TIMEOUT * time.Second
+
+	timer := time.NewTimer(duration)
+	ticker := time.NewTicker(500 * time.Millisecond)
+
+	for {
+		c.mu.RLock()
+		msTypeLen := len(c.Microservices[ms.Type])
+		c.mu.RUnlock()
+
+		// always keep 1 service of each type
+		if msTypeLen == 1 || ms.Base.Status != protocol.Inactive {
+			timer.Reset(duration)
+		}
+
+		select {
+		case <-timer.C:
+			//change to info
+			log["console"].Info("Service %v was inactive for %v. Starting killing process", ms, duration)
+
+		case <-ticker.C:
+			continue
+		}
+
+		break
+	}
+
+	if err := c.killService(ms); err != nil {
+		log["console"].Error("Unable to kill ms %v: %v", ms, err)
+		return
+	}
+}
+
+func (c *Controller) killService(ms *protocol.MsInfo) error {
+	killMsg := protocol.Message{
+		ID:      crypto.GenerateID(crypto.MESSAGE_ID),
+		Type:    protocol.KILL,
+		Content: ms.Base.ID,
+	}
+
+	var agent *protocol.AgentInfo
+	for _, a := range c.AgentInfo {
+		if a.Base.NodeID == ms.Base.NodeID {
+			agent = a
+			break
+		}
+	}
+
+	agentConn := c.agentsConn[agent.Base.ID]
+
+	resp, err := agentConn.SendRequest(killMsg)
+	if err != nil {
+		return err
+	}
+	if !resp.IsCorrect(killMsg.Type) {
+		return fmt.Errorf("Agent responded with incorrect message: %v", resp)
+	}
+
+	typee := protocol.ServiceType(resp.Content)
+
+	//remove ms from maps
+	for i, m := range c.Microservices[typee] {
+		if ms.Base.ID == m.Base.ID {
+			c.Microservices[typee] = slices.Delete(c.Microservices[typee], i, i+1)
+			break
+		}
+	}
+
+	//after deleting ms lb/agent should update thier ms map to controller through async
+
+	return nil
+}
+
+func (c *Controller) killLB(lb *protocol.LBalancerInfo) error {
+	log["console"].Debug("Killing lb %v", lb)
+	return nil
+}
+
 func (c *Controller) monitorSystemLoad() {
 	err := c.coldStart()
 	if err != nil {
@@ -1033,6 +1201,7 @@ func (c *Controller) createNewAgent(port string, nodeID string) (*protocol.Agent
 			Host:   "localhost",
 			Port:   port,
 			Status: protocol.Healthy,
+			Parent: protocol.PARENT_AGENT,
 		},
 		Process:       cmd.Process,
 		Microservices: make(map[protocol.ServiceType][]*protocol.MsInfo),
@@ -1057,7 +1226,7 @@ func (c *Controller) connectToAgent(agent *protocol.AgentInfo) error {
 	}
 
 	//expicit delcaration that connection to agent SHOULDN'T reconnect by itself
-	conn.Reconnecting = false
+	conn.Reconnecting.Store(false)
 
 	conn.Mu.Lock()
 	c.agentsConn[agent.Base.ID] = conn
@@ -1292,6 +1461,7 @@ func (c *Controller) createNewLoadBalancer(port string) (*protocol.LBalancerInfo
 			Host:   "localhost",
 			Port:   port,
 			Status: protocol.Healthy,
+			Parent: protocol.PARENT_LB,
 		},
 		Process:       cmd.Process,
 		Microservices: make(map[protocol.ServiceType][]*protocol.MsInfo),
@@ -1561,6 +1731,8 @@ func (c *Controller) createNewService(serviceType protocol.ServiceType) (*protoc
 	if err != nil {
 		return nil, nil, logger.StrToError(log, "Parse ms from response %v", err)
 	}
+
+	go c.noLoadCountdownService(ms)
 
 	//update agents curr ms port
 	agent.MsCurrPort = ms.Base.Port

@@ -15,7 +15,13 @@ const (
 
 	Busy
 
+	Inactive
+
 	Unknown
+)
+
+const (
+	NODE_TIMEOUT = 5
 )
 
 type Node interface {
@@ -25,7 +31,16 @@ type Node interface {
 	String() string
 }
 
+type ParentType string
+
+const (
+	PARENT_MS    ParentType = "MS"
+	PARENT_LB    ParentType = "LB"
+	PARENT_AGENT ParentType = "AGENT"
+)
+
 type NodeBase struct {
+	Parent ParentType
 	ID     string
 	NodeID string
 
@@ -42,8 +57,9 @@ func (n *NodeBase) IsLoadStable(max_load uint32) bool {
 	return n.CurrentLoadCounter.GetValue() < max_load
 }
 
-func (n *NodeBase) MarkAsHealthy(busyOverride bool) {
-	if busyOverride || n.Status != Busy {
+// make sure you know which of status you override
+func (n *NodeBase) MarkAsHealthy(override bool) {
+	if override || n.Status != Busy && n.Status != Inactive {
 		n.Status = Healthy
 	}
 }
@@ -52,7 +68,12 @@ func (n *NodeBase) MarkAsUnhealthy() {
 	n.Status = Unhealthy
 }
 
+func (n *NodeBase) IsHealthy() bool {
+	return n.Status == Healthy || n.Status == Inactive
+}
+
 func (n *NodeBase) Copy(src *NodeBase, updateCounter bool) {
+	n.Parent = src.Parent
 	n.ID = src.ID
 	n.NodeID = src.NodeID
 	n.Host = src.Host

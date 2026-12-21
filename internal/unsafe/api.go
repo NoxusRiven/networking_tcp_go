@@ -513,7 +513,7 @@ func (api *APIGateway) findLbForRequest(serviceType protocol.ServiceType) *proto
 		api.mu.Lock()
 		for _, lbInf := range api.LbInfo {
 			services, ok := lbInf.Microservices[serviceType]
-			if !ok || len(services) == 0 || lbInf.Base.Status != protocol.Healthy {
+			if !ok || len(services) == 0 || !lbInf.Base.IsHealthy() {
 				continue
 			}
 
