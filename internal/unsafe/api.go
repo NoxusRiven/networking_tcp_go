@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"golang.org/x/sync/singleflight"
+	"golang.org/x/time/rate"
 )
 
 var log = logger.NewLoggers(
@@ -41,6 +42,9 @@ var log = logger.NewLoggers(
 
 const (
 	CONNECTION_NUM = 4
+
+	//per second
+	RATE_LIMIT = 6
 )
 
 const (
@@ -151,7 +155,6 @@ func (api *APIGateway) raportCurrentCliLoad() {
 
 		api.mu.RLock()
 		hasLoad := false
-		// typ wartości dopasuj do definicji api.CurrentClientLoad
 		snapshot := make(map[protocol.ServiceType]uint32, len(api.CurrentClientLoad))
 		for sType, count := range api.CurrentClientLoad {
 			snapshot[sType] = count
@@ -161,7 +164,6 @@ func (api *APIGateway) raportCurrentCliLoad() {
 		}
 		api.mu.RUnlock()
 
-		// Jeśli wszystko jest na 0 i już raz wysłaliśmy zera, nie spamuj
 		if !hasLoad && sentZero {
 			continue
 		}
@@ -435,11 +437,27 @@ func (api *APIGateway) messageWorker(conn *protocol.Connection) {
 func (api *APIGateway) handleClient(cliConn *protocol.Connection) {
 	defer cliConn.Close()
 
+	// limits client requests to RATE_LIMIT - 1 per second
+	limiter := rate.NewLimiter(rate.Limit(RATE_LIMIT), 1)
+
 	for {
 		cliRequest, err := protocol.Receive(cliConn.RW.Reader)
 		if err != nil {
 			log["console"].Error("Error while reading request from client: %v", err)
 			return
+		}
+
+		// if rate is exceeded drop request and responde to cli with explanation
+		if !limiter.Allow() {
+			cliConn.Mu.Lock()
+			_ = protocol.Send(cliConn.RW.Writer, protocol.Message{
+				ID:      cliRequest.ID,
+				Type:    cliRequest.Type,
+				Code:    protocol.ERROR,
+				Content: "rate limit exceeded",
+			})
+			cliConn.Mu.Unlock()
+			continue
 		}
 
 		log["console"].Debug("Received request from client: %v", cliRequest)

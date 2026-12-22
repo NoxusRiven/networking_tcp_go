@@ -44,7 +44,6 @@ const (
 type CodeType uint16
 
 const (
-	INFO    CodeType = 100
 	SUCCESS CodeType = 200
 	ERROR   CodeType = 400
 )
