@@ -41,6 +41,8 @@ For now host only will work for API and Controller. If config has to be present,
 Check example file "system.config.json.example".
 
 # Testing
-Performance testing was done with [ApacheJmeter](https://jmeter.apache.org/). Tests were done only using "Idle Service" to simulate trafic with different verations of number of Client connections and durations between first and last connection.
+Testing was performed using [ApacheJmeter](https://jmeter.apache.org/). 
+1. Performance tests used "Idle Service" to simulate trafic with different verations of number of Client connections and durations between first and last connection (example: 50 cli connections within 3seconds).
+2. Limit rate testing used "Ping Service" to check if API Gateway succesfully limis Client from sending many requests per sencond to system, forwards only allowed amount of requests per second
 This type of testing was done with "unsafe api" to skip key exchange just to make jmeter test simpler to implement
 
